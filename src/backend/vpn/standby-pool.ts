@@ -138,7 +138,7 @@ export class StandbyPool extends EventEmitter {
     if (configId !== undefined && configId !== null) {
       db.prepare(`
         UPDATE configs
-        SET quota_cooldown_until = ?, last_status = 'rate_limited'
+        SET quota_cooldown_until = ?
         WHERE id = ?
       `).run(resetAtUtc, configId);
     }
@@ -180,7 +180,7 @@ export class StandbyPool extends EventEmitter {
 
     db.prepare(`
       UPDATE configs
-      SET quota_cooldown_until = ?, last_status = 'rate_limited'
+      SET quota_cooldown_until = ?
       WHERE id = ?
     `).run(resetAtUtc, configId);
 
