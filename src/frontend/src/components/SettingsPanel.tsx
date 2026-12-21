@@ -43,6 +43,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [selectedModel, setSelectedModel] = useState<string>(
     status?.verificationModel || 'opencode/deepseek-v4.1-flash-free'
   );
+  const [slotCount, setSlotCount] = useState<string>(String(status?.slotCount || 3));
+  const [autoFailover, setAutoFailover] = useState<boolean>(status?.autoFailoverEnabled !== false);
+  const [healthInterval, setHealthInterval] = useState<string>(String(status?.healthCheckIntervalSeconds || 60));
+  const [standbySize, setStandbySize] = useState<string>(String(status?.standbyPoolSize ?? 2));
+  const [gatewayRetries, setGatewayRetries] = useState<string>(String(status?.gatewayMaxRetries ?? 3));
 
   const fetchSources = async () => {
     setSourcesLoading(true);
@@ -243,19 +248,123 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
             <p className="text-xs text-slate-400 leading-relaxed">
               OpenCode Router operates strictly in user-space without altering system-wide network routing.
-              To run OpenCode CLI through the active locked proxy tunnel, execute:
+              By default, <code className="text-cyan-300 font-mono">opencode-vpn</code> auto-leases the least-loaded active slot:
             </p>
 
-            <div className="flex items-center justify-between p-3 rounded-xl bg-[#070b14] border border-slate-800 font-mono text-xs">
-              <span className="text-emerald-400 font-bold">$ opencode-vpn</span>
-              <button
-                onClick={copyLauncher}
-                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition"
-              >
-                {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copied ? 'Copied' : 'Copy'}</span>
-              </button>
+            {[
+              { cmd: 'opencode-vpn', desc: 'Smart auto-lease + transparent failover gateway' },
+              { cmd: 'opencode-vpn --slot 2', desc: 'Pin session to Slot #2' },
+              { cmd: 'opencode-vpn --auto-slot --auto', desc: 'Auto-slot + OpenCode auto-approve' },
+              { cmd: 'opencode-vpn --port 10811', desc: 'Direct HTTP port override' }
+            ].map((item) => (
+              <div key={item.cmd} className="flex items-center justify-between p-2.5 rounded-xl bg-[#070b14] border border-slate-800 font-mono text-xs">
+                <div className="min-w-0">
+                  <div className="text-emerald-400 font-bold truncate">$ {item.cmd}</div>
+                  <div className="text-[10px] text-slate-500 font-sans">{item.desc}</div>
+                </div>
+                <button
+                  onClick={() => {
+                    navigator.clipboard.writeText(item.cmd);
+                    setCopied(true);
+                    toast.success(`Copied: ${item.cmd}`);
+                    setTimeout(() => setCopied(false), 1800);
+                  }}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition shrink-0"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy</span>
+                </button>
+              </div>
+            ))}
+          </div>
+
+          {/* Card: Multi-Slot & Auto-Failover */}
+          <div className="rounded-2xl bg-[#0d1422] border border-slate-800/80 p-6 shadow-xl space-y-4">
+            <div className="flex items-center gap-2.5 pb-3 border-b border-slate-800">
+              <Server className="w-4 h-4 text-emerald-400" />
+              <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                Multi-Slot & Auto-Failover
+              </h3>
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="space-y-1">
+                <label className="text-slate-300 font-semibold">Default Slot Count</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={slotCount}
+                  onChange={(e) => {
+                    setSlotCount(e.target.value);
+                    onUpdateSetting('slot_count', e.target.value);
+                  }}
+                  className="w-full bg-[#070b14] border border-slate-800 rounded-xl px-3 py-2 font-mono text-cyan-300 focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-300 font-semibold">Health Check Interval (sec)</label>
+                <input
+                  type="number"
+                  min={15}
+                  max={600}
+                  value={healthInterval}
+                  onChange={(e) => {
+                    setHealthInterval(e.target.value);
+                    onUpdateSetting('health_check_interval_seconds', e.target.value);
+                  }}
+                  className="w-full bg-[#070b14] border border-slate-800 rounded-xl px-3 py-2 font-mono text-cyan-300 focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-300 font-semibold">Hot Standby Pool Size</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={5}
+                  value={standbySize}
+                  onChange={(e) => {
+                    setStandbySize(e.target.value);
+                    onUpdateSetting('standby_pool_size', e.target.value);
+                  }}
+                  className="w-full bg-[#070b14] border border-slate-800 rounded-xl px-3 py-2 font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-300 font-semibold">Gateway Max 429 Retries</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={10}
+                  value={gatewayRetries}
+                  onChange={(e) => {
+                    setGatewayRetries(e.target.value);
+                    onUpdateSetting('gateway_max_retries', e.target.value);
+                  }}
+                  className="w-full bg-[#070b14] border border-slate-800 rounded-xl px-3 py-2 font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-center justify-between p-3 rounded-xl bg-[#070b14] border border-slate-800 cursor-pointer text-xs">
+              <div>
+                <div className="font-semibold text-white">Enable Background Auto-Failover</div>
+                <div className="text-[11px] text-slate-400">
+                  Automatically rotate a slot to a new distinct-IP node after 2 consecutive health-check failures.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={autoFailover}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setAutoFailover(next);
+                  onUpdateSetting('auto_failover_enabled', String(next));
+                  toast.success(`Auto-failover ${next ? 'enabled' : 'disabled'}`);
+                }}
+                className="w-4 h-4 accent-emerald-500"
+              />
+            </label>
           </div>
         </div>
 

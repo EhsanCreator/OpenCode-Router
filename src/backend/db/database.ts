@@ -60,6 +60,7 @@ export function initDatabase() {
       success_count INTEGER DEFAULT 0,
       is_active INTEGER DEFAULT 0,
       details_json TEXT,
+      quota_cooldown_until TEXT,
       created_at TEXT DEFAULT (datetime('now'))
     );
 
@@ -96,7 +97,53 @@ export function initDatabase() {
       reason TEXT,
       connected_at TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS proxy_slots (
+      slot_id INTEGER PRIMARY KEY,
+      label TEXT,
+      socks_port INTEGER NOT NULL UNIQUE,
+      http_port INTEGER NOT NULL UNIQUE,
+      config_id INTEGER REFERENCES configs(id) ON DELETE SET NULL,
+      pid INTEGER,
+      egress_ip TEXT,
+      latency_ms INTEGER,
+      status TEXT NOT NULL DEFAULT 'idle',
+      reason TEXT,
+      connected_at TEXT,
+      last_checked_at TEXT,
+      consecutive_health_failures INTEGER DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS session_leases (
+      lease_id TEXT PRIMARY KEY,
+      slot_id INTEGER NOT NULL REFERENCES proxy_slots(slot_id) ON DELETE CASCADE,
+      pid INTEGER,
+      cwd TEXT,
+      label TEXT,
+      created_at TEXT DEFAULT (datetime('now')),
+      last_heartbeat_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_session_leases_slot ON session_leases(slot_id);
+
+    CREATE TABLE IF NOT EXISTS ip_cooldowns (
+      egress_ip TEXT PRIMARY KEY,
+      config_id INTEGER REFERENCES configs(id) ON DELETE SET NULL,
+      reason TEXT,
+      retry_after_seconds INTEGER,
+      reset_at_utc TEXT NOT NULL,
+      reset_status TEXT NOT NULL DEFAULT 'estimated',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
   `);
+
+  // Safe migration for existing databases missing quota_cooldown_until on configs
+  try {
+    db.exec('ALTER TABLE configs ADD COLUMN quota_cooldown_until TEXT');
+  } catch {
+    // column already exists
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_configs_cooldown ON configs(quota_cooldown_until)');
 
   // Seed default settings if missing
   const defaultSettings: Record<string, string> = {
@@ -108,12 +155,31 @@ export function initDatabase() {
     opencode_timeout_seconds: '20',
     rank_by: 'latency',
     scan_candidate_limit: '100',
-    opencode_verification_model: 'opencode/deepseek-v4.1-flash-free'
+    opencode_verification_model: 'opencode/deepseek-v4.1-flash-free',
+    slot_count: '3',
+    auto_failover_enabled: 'true',
+    health_check_interval_seconds: '60',
+    standby_pool_size: '2',
+    gateway_max_retries: '3',
+    default_cooldown_minutes: '1440'
   };
 
   const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(defaultSettings)) {
     insertSetting.run(k, v);
+  }
+  // Upgrade untouched legacy 120-minute default to 24 hours (1440 minutes)
+  db.prepare("UPDATE settings SET value = '1440' WHERE key = 'default_cooldown_minutes' AND value = '120'").run();
+
+  // Seed Slot 1 into proxy_slots if empty
+  const slotCountRow = db.prepare('SELECT COUNT(*) as count FROM proxy_slots').get() as { count: number } | undefined;
+  if (!slotCountRow || slotCountRow.count === 0) {
+    const baseSocks = parseInt(getSetting('socks_port', '10808'), 10) || 10808;
+    const baseHttp = parseInt(getSetting('http_port', '10809'), 10) || 10809;
+    db.prepare(`
+      INSERT OR IGNORE INTO proxy_slots (slot_id, label, socks_port, http_port, status)
+      VALUES (1, 'Slot 1', ?, ?, 'idle')
+    `).run(baseSocks, baseHttp);
   }
 
   // Seed default curated GitHub sources

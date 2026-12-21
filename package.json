@@ -21,6 +21,8 @@
     "dev:frontend": "cd src/frontend && npx vite",
     "test": "npx tsx tests/test-scenarios.ts",
     "test:windows": "npx tsx tests/platform-tests.ts",
+    "test:slots": "npx tsx tests/multi-slot-tests.ts",
+    "test:gateway": "npx tsx tests/failover-gateway-tests.ts",
     "provision:xray": "npx tsx scripts/provision-xray.ts",
     "package:portable": "npx tsx scripts/package-portable.ts",
     "docs:dev": "vitepress dev docs",

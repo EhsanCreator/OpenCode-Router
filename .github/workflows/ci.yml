@@ -2,7 +2,7 @@ name: Cross-Platform CI
 
 on:
   push:
-    branches: [main, 'feature/**', 'feature/*']
+    branches: [main, 'feature/**', 'feature/*', 'feat/**', 'feat/*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -74,6 +74,22 @@ jobs:
         run: |
           npx tsx tests/pipeline-speed-tests.ts 2>&1 | tee pipeline-speed.log || {
             echo "::error::$(tail -n 10 pipeline-speed.log | tr '\n' ' ')"
+            exit 1
+          }
+
+      - name: Run Multi-Slot & Session Lease Tests
+        shell: bash
+        run: |
+          npm run test:slots 2>&1 | tee multi-slot-tests.log || {
+            echo "::error::$(tail -n 10 multi-slot-tests.log | tr '\n' ' ')"
+            exit 1
+          }
+
+      - name: Run Hot Standby & Failover Gateway Tests
+        shell: bash
+        run: |
+          npm run test:gateway 2>&1 | tee failover-gateway-tests.log || {
+            echo "::error::$(tail -n 10 failover-gateway-tests.log | tr '\n' ' ')"
             exit 1
           }
 

@@ -20,10 +20,11 @@ import {
   X
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { CandidateItem } from '../types';
+import { CandidateItem, ProxySlot } from '../types';
 import { extractCountry, formatLatency, getProtocolBadge } from '../utils/formatters';
 
 interface ConfigTableProps {
+  slots?: ProxySlot[];
   onRefreshSources: () => void;
   onImportConfigs: (text: string) => void;
   onOpenSources: () => void;
@@ -123,10 +124,12 @@ const initialSampleItems: CandidateItem[] = [
 ];
 
 export const ConfigTable: React.FC<ConfigTableProps> = ({
+  slots = [],
   onRefreshSources,
   onImportConfigs,
   onOpenSources
 }) => {
+  const [targetSlotId, setTargetSlotId] = useState<number>(1);
   const [items, setItems] = useState<CandidateItem[]>(initialSampleItems);
   const [loading, setLoading] = useState<boolean>(false);
   const [page, setPage] = useState<number>(1);
@@ -194,12 +197,16 @@ export const ConfigTable: React.FC<ConfigTableProps> = ({
 
   const handleActivate = async (id: number, remark: string) => {
     setActivatingId(id);
-    const toastId = toast.loading(`Activating ${remark || `node #${id}`}...`);
+    const toastId = toast.loading(`Activating ${remark || `node #${id}`} on Slot #${targetSlotId}...`);
     try {
-      const res = await fetch(`/api/configs/${id}/activate`, { method: 'POST' });
+      const res = await fetch(`/api/configs/${id}/activate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slotId: targetSlotId })
+      });
       const data = await res.json();
       if (res.ok) {
-        toast.success(`Active connection locked: ${remark || `Node #${id}`}`, { id: toastId });
+        toast.success(`Slot #${targetSlotId} locked: ${remark || `Node #${id}`}`, { id: toastId });
         fetchConfigs();
       } else {
         toast.error(data.error || 'Failed to activate proxy', { id: toastId });
@@ -286,7 +293,22 @@ export const ConfigTable: React.FC<ConfigTableProps> = ({
         </div>
 
         {/* Right: Actions */}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 bg-[#070b14] border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs">
+            <span className="text-slate-400">Target:</span>
+            <select
+              value={targetSlotId}
+              onChange={(e) => setTargetSlotId(parseInt(e.target.value, 10) || 1)}
+              className="bg-transparent text-cyan-300 font-mono font-bold focus:outline-none cursor-pointer"
+            >
+              {(slots.length > 0 ? slots : [{ slotId: 1, label: 'Slot 1', httpPort: 10809 }]).map((s) => (
+                <option key={s.slotId} value={s.slotId} className="bg-slate-900 text-slate-200">
+                  {s.label || `Slot ${s.slotId}`} (:{s.httpPort})
+                </option>
+              ))}
+            </select>
+          </div>
+
           <button
             onClick={() => setShowImportModal(true)}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-xs font-semibold transition"
@@ -429,17 +451,15 @@ export const ConfigTable: React.FC<ConfigTableProps> = ({
                             <Play className={`w-3.5 h-3.5 ${isItemTesting ? 'animate-spin' : ''}`} />
                           </button>
 
-                          {/* Activate */}
-                          {item.is_active !== 1 && (
-                            <button
-                              onClick={() => handleActivate(item.id, item.remark)}
-                              disabled={isItemActivating}
-                              title="Lock as active proxy"
-                              className="p-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 transition disabled:opacity-50"
-                            >
-                              <Zap className={`w-3.5 h-3.5 ${isItemActivating ? 'animate-spin' : ''}`} />
-                            </button>
-                          )}
+                          {/* Activate on selected slot */}
+                          <button
+                            onClick={() => handleActivate(item.id, item.remark)}
+                            disabled={isItemActivating}
+                            title={`Assign to Slot #${targetSlotId}`}
+                            className="p-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 transition disabled:opacity-50"
+                          >
+                            <Zap className={`w-3.5 h-3.5 ${isItemActivating ? 'animate-spin' : ''}`} />
+                          </button>
 
                           {/* Delete */}
                           <button
