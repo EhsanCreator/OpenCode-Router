@@ -417,6 +417,18 @@ export class Platform {
       } catch {
         return false;
       }
+    } else if (this.isMacOS()) {
+      try {
+        const out = execFileSync('ps', ['-p', String(pid), '-o', 'comm=,args='], {
+          encoding: 'utf-8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim().toLowerCase();
+        if (!out) return false;
+        return expectedNames.some((name) => out.includes(name.toLowerCase()));
+      } catch {
+        return false;
+      }
     } else {
       try {
         const commPath = `/proc/${pid}/comm`;
@@ -682,6 +694,19 @@ export class Platform {
         }
       } catch {}
       return null;
+    } else if (this.isMacOS()) {
+      try {
+        const out = execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+          encoding: 'utf-8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+        if (out) {
+          const parsed = Date.parse(out);
+          if (Number.isFinite(parsed)) return parsed;
+        }
+      } catch {}
+      return null;
     } else {
       return this.getLinuxProcessStartTimeMs(pid);
     }
@@ -779,6 +804,92 @@ export class Platform {
 
         if (record.commandLinePattern) {
           if (!cmdLine.includes(record.commandLinePattern.toLowerCase())) {
+            return false;
+          }
+        }
+
+        return true;
+      } catch {
+        return false;
+      }
+    } else if (this.isMacOS()) {
+      try {
+        const lstartOut = execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+          encoding: 'utf-8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+        const commOut = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], {
+          encoding: 'utf-8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+        const argsOut = execFileSync('ps', ['-p', String(pid), '-o', 'args='], {
+          encoding: 'utf-8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+
+        if (!lstartOut || !argsOut) {
+          return false;
+        }
+
+        // A. Validate executable path (comm or argv[0]), resolving symlinks
+        const firstArg = argsOut.split(/\s+/)[0] || '';
+        const candidates = [commOut, firstArg].filter(Boolean);
+        let normalizedExpectedExe = path.resolve(record.executablePath);
+        try {
+          if (fs.existsSync(normalizedExpectedExe)) {
+            normalizedExpectedExe = fs.realpathSync(normalizedExpectedExe);
+          }
+        } catch {}
+
+        const exeMatched = candidates.some((cand) => {
+          let resolvedCand = path.isAbsolute(cand) ? path.resolve(cand) : '';
+          if (resolvedCand) {
+            try {
+              if (fs.existsSync(resolvedCand)) {
+                resolvedCand = fs.realpathSync(resolvedCand);
+              }
+            } catch {}
+            return resolvedCand === normalizedExpectedExe;
+          }
+          // Fall back to resolved lookup only if basename matches exact expected basename
+          return path.basename(cand) === path.basename(normalizedExpectedExe);
+        });
+        if (!exeMatched) {
+          return false;
+        }
+
+        // B. Validate process creation start time (within ±30000ms)
+        const startMs = Date.parse(lstartOut);
+        if (!Number.isFinite(startMs)) {
+          return false;
+        }
+        if (Math.abs(startMs - record.startedAt) > 30000) {
+          return false;
+        }
+
+        // C. Validate config path in command line args
+        if (record.configPath) {
+          const normalizedConfig = path.resolve(record.configPath);
+          let realConfig = normalizedConfig;
+          try {
+            if (fs.existsSync(normalizedConfig)) {
+              realConfig = fs.realpathSync(normalizedConfig);
+            }
+          } catch {}
+          const configMatched =
+            argsOut.includes(normalizedConfig) ||
+            argsOut.includes(realConfig) ||
+            argsOut.includes(record.configPath);
+          if (!configMatched) {
+            return false;
+          }
+        }
+
+        if (record.commandLinePattern) {
+          if (!argsOut.toLowerCase().includes(record.commandLinePattern.toLowerCase())) {
             return false;
           }
         }
