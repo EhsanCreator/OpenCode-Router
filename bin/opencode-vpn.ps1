@@ -26,7 +26,7 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         $i++
     } elseif ($a -like '--port=*') {
         $explicitPort = $a.Substring(7)
-    } elseif ($a -eq '--auto') {
+    } elseif ($a -eq '--auto-slot') {
         $forceAuto = $true
         $explicitSlot = $null
     } elseif ($a -eq '--') {

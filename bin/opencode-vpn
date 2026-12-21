@@ -10,6 +10,7 @@ FORCE_AUTO=false
 PASSTHROUGH_ARGS=()
 
 # Parse OpenCode-Router flags before forwarding remaining args to opencode
+# Note: --auto is intentionally NOT consumed here so it passes through to OpenCode v2 (auto-approve permissions).
 while [ $# -gt 0 ]; do
   case "$1" in
     --slot)
@@ -28,7 +29,7 @@ while [ $# -gt 0 ]; do
       EXPLICIT_PORT="${1#--port=}"
       shift
       ;;
-    --auto)
+    --auto-slot)
       FORCE_AUTO=true
       EXPLICIT_SLOT=""
       shift
@@ -164,13 +165,62 @@ if [ "$INJECT_STANDALONE" = true ] && "$OPENCODE_BIN" --help 2>&1 | grep -q -- '
 fi
 
 if [ -n "$LEASE_ID" ]; then
-  release_lease() {
+  GW_CONFIG_FILE=""
+  if [ -z "${OPENCODE_CONFIG:-}" ] && [ "${OPENCODE_GATEWAY_ENABLED:-1}" != "0" ]; then
+    GW_CONFIG_FILE="/tmp/opencode-router-gw-$$.json"
+    GW_BASE_URL="${ROUTER_URL}/gateway/slot/${ASSIGNED_SLOT}/inference/openai/v1"
+    (umask 077 && printf '{"$schema":"https://opencode.ai/config.json","providers":{"opencode":{"settings":{"baseURL":"%s"}}}}
+' "$GW_BASE_URL" > "$GW_CONFIG_FILE") 2>/dev/null || GW_CONFIG_FILE=""
+    if [ -n "$GW_CONFIG_FILE" ]; then
+      export OPENCODE_CONFIG="$GW_CONFIG_FILE"
+      echo "[OpenCode Router] Transparent Failover Gateway active: ${GW_BASE_URL}" >&2
+    fi
+  fi
+
+  cleanup_session() {
+    if [ -n "$GW_CONFIG_FILE" ] && [ -f "$GW_CONFIG_FILE" ]; then
+      rm -f "$GW_CONFIG_FILE" >/dev/null 2>&1 || true
+    fi
     curl -s --max-time 1 -X DELETE "${ROUTER_URL}/api/slots/lease/${LEASE_ID}" >/dev/null 2>&1 || true
   }
-  trap release_lease EXIT INT TERM
-  "$OPENCODE_BIN" "${FINAL_ARGS[@]}"
-  EXIT_CODE=$?
-  exit $EXIT_CODE
+  trap cleanup_session EXIT INT TERM
+
+  # Safety net for non-interactive 'opencode run': auto-rotate & --continue on recoverable stream/quota exit
+  if [ "$FIRST_ARG" = "run" ] && [ "${OPENCODE_AUTO_RESUME:-1}" != "0" ]; then
+    RUN_LOG="/tmp/opencode-router-run-$$.log"
+    MAX_RESUMES=2
+    RESUME_COUNT=0
+    HAS_STANDALONE=false
+    for fa in "${FINAL_ARGS[@]}"; do
+      if [ "$fa" = "--standalone" ]; then HAS_STANDALONE=true; break; fi
+    done
+
+    "$OPENCODE_BIN" "${FINAL_ARGS[@]}" 2> >(tee "$RUN_LOG" >&2)
+    EXIT_CODE=$?
+
+    while [ $EXIT_CODE -ne 0 ] && [ $RESUME_COUNT -lt $MAX_RESUMES ]; do
+      if grep -Eqi "free usage limit|rate limit|http 429|econnreset|etimedout|stream error|socket hang up" "$RUN_LOG" 2>/dev/null; then
+        RESUME_COUNT=$((RESUME_COUNT + 1))
+        echo "[OpenCode Router] Recoverable interruption detected. Rotating Slot #${ASSIGNED_SLOT} and resuming session (attempt ${RESUME_COUNT}/${MAX_RESUMES})..." >&2
+        curl -s --max-time 30 -X POST "${ROUTER_URL}/api/slots/${ASSIGNED_SLOT}/rotate" >/dev/null 2>&1 || true
+        if [ "$HAS_STANDALONE" = true ]; then
+          "$OPENCODE_BIN" run --standalone --continue "Continue from where you stopped and finish the task." 2> >(tee "$RUN_LOG" >&2)
+        else
+          "$OPENCODE_BIN" run --continue "Continue from where you stopped and finish the task." 2> >(tee "$RUN_LOG" >&2)
+        fi
+        EXIT_CODE=$?
+      else
+        break
+      fi
+    done
+
+    rm -f "$RUN_LOG" >/dev/null 2>&1 || true
+    exit $EXIT_CODE
+  else
+    "$OPENCODE_BIN" "${FINAL_ARGS[@]}"
+    EXIT_CODE=$?
+    exit $EXIT_CODE
+  fi
 else
   exec "$OPENCODE_BIN" "${FINAL_ARGS[@]}"
 fi
