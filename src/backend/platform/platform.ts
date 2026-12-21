@@ -814,17 +814,17 @@ export class Platform {
       }
     } else if (this.isMacOS()) {
       try {
-        const lstartOut = execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+        const lstartOut = execFileSync('ps', ['-p', String(record.pid), '-o', 'lstart='], {
           encoding: 'utf-8',
           timeout: 3000,
           stdio: ['ignore', 'pipe', 'ignore']
         }).trim();
-        const commOut = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], {
+        const commOut = execFileSync('ps', ['-p', String(record.pid), '-o', 'comm='], {
           encoding: 'utf-8',
           timeout: 3000,
           stdio: ['ignore', 'pipe', 'ignore']
         }).trim();
-        const argsOut = execFileSync('ps', ['-p', String(pid), '-o', 'args='], {
+        const argsOut = execFileSync('ps', ['-p', String(record.pid), '-o', 'args='], {
           encoding: 'utf-8',
           timeout: 3000,
           stdio: ['ignore', 'pipe', 'ignore']
@@ -870,7 +870,7 @@ export class Platform {
           return false;
         }
 
-        // C. Validate config path in command line args
+        // C. Validate config path in command line args (matching absolute, realpath, or cwd-resolved relative args)
         if (record.configPath) {
           const normalizedConfig = path.resolve(record.configPath);
           let realConfig = normalizedConfig;
@@ -879,7 +879,30 @@ export class Platform {
               realConfig = fs.realpathSync(normalizedConfig);
             }
           } catch {}
+          const tokens = argsOut.split(/\s+/).filter(Boolean);
+          const tokenMatched = tokens.some((arg) => {
+            try {
+              const cleaned = arg.replace(/^--?[a-zA-Z0-9_-]+=/, '');
+              const resolved = path.resolve(cleaned);
+              let realArg = resolved;
+              try {
+                if (fs.existsSync(resolved)) {
+                  realArg = fs.realpathSync(resolved);
+                }
+              } catch {}
+              return (
+                resolved === normalizedConfig ||
+                realArg === realConfig ||
+                arg === record.configPath ||
+                arg.includes(normalizedConfig) ||
+                arg.includes(realConfig)
+              );
+            } catch {
+              return false;
+            }
+          });
           const configMatched =
+            tokenMatched ||
             argsOut.includes(normalizedConfig) ||
             argsOut.includes(realConfig) ||
             argsOut.includes(record.configPath);
