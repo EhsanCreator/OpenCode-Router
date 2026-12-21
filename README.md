@@ -56,7 +56,11 @@ UI screenshots will be published after a reproducible, fully synthetic demo data
 - **Intelligent Error Classifier**: Distinguishes IP-based rate limits (which trigger automatic node rotation) from account-level quota exhaustion and authentication failures, preventing useless switching loops.
 - **Isolated Target Execution (`opencode-vpn`)**: Injects `http_proxy`, `https_proxy`, and `all_proxy` environment variables exclusively into OpenCode, keeping your OS, browsers, and terminal sessions unaffected.
 - **Zero Root Privilege Requirement**: Operates completely on high loopback ports (`127.0.0.1:10808` SOCKS5, `10809` HTTP) as a standard user; never prompts for your sudo password during daily use.
-- **Modern Responsive Web GUI**: Live status streaming via Server-Sent Events (SSE), search filters, manual node testing, and one-click connection switching.
+- **Multi-Slot / Per-Session Routing**: Runs multiple isolated Xray processes on consecutive local port pairs (`10808/10809`, `10810/10811`, ...) with distinct egress IPs so parallel OpenCode sessions never share the same exit IP or interrupt each other during rotation.
+- **Smart Auto-Leasing (`opencode-vpn`)**: Automatically assigns the least-loaded active slot to each terminal session, supports explicit `--slot N`, `--port P`, and `--auto-slot` selection, preserves `--auto` passthrough to OpenCode v2, and releases leases automatically on exit.
+- **Hot Standby Pool & Transparent 429 Failover Gateway**: Pre-warms distinct-IP standby tunnels and transparently retries IP-level HTTP 429 / transient network failures for OpenCode free models via `/gateway/slot/:slotId/*` before the agent sees an error (with an `opencode run --continue` auto-resume safety net).
+- **24h Config & IP Quota Cooldown**: Records confirmed (`Retry-After`) or 24-hour estimated cooldown timers so exhausted configs and egress IPs are automatically skipped by `CandidateRanker` until reset.
+- **Modern Responsive Web GUI**: Live status streaming via Server-Sent Events (SSE), multi-slot management cards, Hot Standby Pool & cooldown reset timers, search filters, manual node testing, and one-click connection switching.
 - **Persistent Local Caching**: Stores test history, candidate rankings, and subscription sources in a lightweight local SQLite database.
 
 ---
@@ -235,6 +239,12 @@ bin/opencode-vpn run "Explain TypeScript generics"
 
 # Pure machine-readable response
 bin/opencode-vpn run "What is 2 + 2? Answer in one word." --pure
+
+# Multi-slot & smart session leasing examples
+opencode-vpn                        # Smart auto-lease + transparent 429 failover gateway
+opencode-vpn --slot 2               # Pin session to Slot #2 (HTTP :10811 / SOCKS :10810)
+opencode-vpn --auto-slot --auto     # Explicit auto-slot + OpenCode v2 --auto permission approve
+opencode-vpn --port 10811           # Direct HTTP port override (skips API lease)
 ```
 
 ### Creating a System-Wide Alias / Symlink
@@ -258,6 +268,8 @@ OpenCode Router implements a multi-inbound local loopback proxy listener:
 
 - **SOCKS5 Listener**: `127.0.0.1:10808` (Mapped to `all_proxy` and `ALL_PROXY`)
 - **HTTP Listener**: `127.0.0.1:10809` (Mapped to `http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`)
+- **Multi-Slot Port Pairs**: Additional slots run isolated Xray processes on consecutive local port pairs (`Slot 2: 10810/10811`, `Slot 3: 10812/10813`, ...) with custom port overrides supported (ports `11700–11749` are reserved for the Hot Standby Pool and `11800–11899` for ephemeral tunnel probing).
+- **Transparent Failover Gateway (Free Models)**: When leased from the running router, `opencode-vpn` points OpenCode's `opencode` provider `baseURL` to `http://127.0.0.1:<PORT>/gateway/slot/<slotId>/inference/openai/v1` via a temporary `0600` config file so IP-level HTTP 429 and transient errors swap to a standby node and replay seamlessly without stopping the agent.
 
 Traffic flow:
 1. `bin/opencode-vpn` exports loopback proxy variables into the OpenCode process environment.
@@ -316,6 +328,12 @@ npm test
 
 # Run cross-platform platform abstraction & Windows compatibility tests
 npm run test:windows
+
+# Run multi-slot, session leasing, and macOS process ownership tests
+npm run test:slots
+
+# Run Hot Standby Pool, 24h cooldown, and transparent 429 failover gateway tests
+npm run test:gateway
 
 # Run high-speed 3-stage pipeline & canary benchmark tests
 npx tsx tests/pipeline-speed-tests.ts
