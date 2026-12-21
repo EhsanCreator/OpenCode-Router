@@ -596,6 +596,14 @@ export class ConnectionOrchestrator extends EventEmitter {
             const errorCategory = isAuth ? 'AUTH_ERROR' : 'ACCOUNT_QUOTA';
             this.recordCandidateResult(candidate.id, candidate.proxyResult.latencyMs, 1, 0, errorCategory, opencodeResult.userMessage);
             db.prepare(`UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?`).run(candidate.id);
+            if (!isAuth) {
+              StandbyPool.getInstance().recordConfigCooldown(
+                candidate.id,
+                candidate.proxyResult.egressIp,
+                opencodeResult.quotaReset?.retryAfterSeconds,
+                opencodeResult.userMessage
+              );
+            }
 
             const resetNote = opencodeResult.quotaReset?.resetMessage
               ? ` ${opencodeResult.quotaReset.resetMessage}`

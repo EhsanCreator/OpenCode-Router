@@ -60,6 +60,7 @@ export function initDatabase() {
       success_count INTEGER DEFAULT 0,
       is_active INTEGER DEFAULT 0,
       details_json TEXT,
+      quota_cooldown_until TEXT,
       created_at TEXT DEFAULT (datetime('now'))
     );
 
@@ -136,6 +137,14 @@ export function initDatabase() {
     );
   `);
 
+  // Safe migration for existing databases missing quota_cooldown_until on configs
+  try {
+    db.exec('ALTER TABLE configs ADD COLUMN quota_cooldown_until TEXT');
+  } catch {
+    // column already exists
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_configs_cooldown ON configs(quota_cooldown_until)');
+
   // Seed default settings if missing
   const defaultSettings: Record<string, string> = {
     socks_port: '10808',
@@ -152,13 +161,15 @@ export function initDatabase() {
     health_check_interval_seconds: '60',
     standby_pool_size: '2',
     gateway_max_retries: '3',
-    default_cooldown_minutes: '120'
+    default_cooldown_minutes: '1440'
   };
 
   const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(defaultSettings)) {
     insertSetting.run(k, v);
   }
+  // Upgrade untouched legacy 120-minute default to 24 hours (1440 minutes)
+  db.prepare("UPDATE settings SET value = '1440' WHERE key = 'default_cooldown_minutes' AND value = '120'").run();
 
   // Seed Slot 1 into proxy_slots if empty
   const slotCountRow = db.prepare('SELECT COUNT(*) as count FROM proxy_slots').get() as { count: number } | undefined;

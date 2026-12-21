@@ -23,12 +23,18 @@ export class CandidateRanker {
    */
   public static getRankedCandidates(limit: number | 'all' = 100): RankedConfigRow[] {
     const isAll = limit === 'all' || limit <= 0;
+    const nowIso = new Date().toISOString();
     const query = `
       SELECT
         id, protocol, address, port, remark, security, network, details_json,
         last_status, last_latency_ms, consecutive_failures, success_count
       FROM configs
       WHERE consecutive_failures < 5
+        AND (quota_cooldown_until IS NULL OR quota_cooldown_until <= ?)
+        AND id NOT IN (
+          SELECT config_id FROM ip_cooldowns
+          WHERE config_id IS NOT NULL AND reset_at_utc > ?
+        )
       ORDER BY
         CASE
           WHEN last_status = 'working' THEN 1
@@ -50,8 +56,8 @@ export class CandidateRanker {
     `;
 
     const rows = (isAll
-      ? db.prepare(query).all()
-      : db.prepare(query).all((limit as number) * 3)) as any[];
+      ? db.prepare(query).all(nowIso, nowIso)
+      : db.prepare(query).all(nowIso, nowIso, (limit as number) * 3)) as any[];
 
     // Calculate smart score
     const scored: RankedConfigRow[] = rows.map((r) => {

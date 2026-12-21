@@ -8,6 +8,7 @@ import { db, initDatabase } from '../src/backend/db/database';
 import { SlotManager } from '../src/backend/vpn/slot-manager';
 import { StandbyPool, STANDBY_PORT_MIN, STANDBY_PORT_MAX } from '../src/backend/vpn/standby-pool';
 import { FailoverGateway } from '../src/backend/vpn/failover-gateway';
+import { CandidateRanker } from '../src/backend/tester/candidate-ranker';
 import { startServer } from '../src/backend/server';
 
 function httpPost(
@@ -223,6 +224,44 @@ async function runFailoverGatewayTests() {
       assert(launcherText.includes('--continue "Continue from where you stopped'), 'Launcher must support run auto-resume');
       assert.strictEqual(res.status !== null, true, 'Launcher syntax/execution should complete cleanly');
       console.log('  ✔ Launcher preserves --auto for OpenCode, handles --auto-slot, configures gateway, and keeps run auto-resume.\n');
+    }
+
+    // Test 5: 24-hour config-level quota cooldown skips config in CandidateRanker
+    console.log('▶ Test 5: 24h Config-Level Quota Cooldown & CandidateRanker Exclusion');
+    {
+      const hash = `cooldown-test-${Date.now()}`;
+      const inserted = db.prepare(`
+        INSERT INTO configs (protocol, address, port, remark, security, network, raw_url, config_hash, last_status, success_count, details_json)
+        VALUES ('vless', '203.0.113.250', 443, 'Cooldown_Test_Node', 'reality', 'tcp', 'vless://test', ?, 'working', 999, '{}')
+      `).run(hash);
+      const cfgId = Number(inserted.lastInsertRowid);
+
+      try {
+        const beforeIds = CandidateRanker.getRankedCandidates('all').map((c) => c.id);
+        assert(beforeIds.includes(cfgId), 'Test config must initially appear in CandidateRanker');
+
+        const cd = standbyPool.recordConfigCooldown(cfgId, '198.51.100.203', undefined, 'Daily quota hit');
+        assert(cd.ttlSeconds >= 86400 - 5, `Default cooldown should be >= 24h (got ${cd.ttlSeconds}s)`);
+
+        const duringIds = CandidateRanker.getRankedCandidates('all').map((c) => c.id);
+        assert(!duringIds.includes(cfgId), 'Cooled-down config must be excluded from CandidateRanker');
+
+        standbyPool.clearCooldown('198.51.100.203');
+        const afterClearIds = CandidateRanker.getRankedCandidates('all').map((c) => c.id);
+        assert(afterClearIds.includes(cfgId), 'Cleared config must re-appear in CandidateRanker');
+
+        // Also test expiry clearing
+        standbyPool.recordConfigCooldown(cfgId, null, undefined, 'No IP quota hit');
+        assert(!CandidateRanker.getRankedCandidates('all').map((c) => c.id).includes(cfgId), 'No-IP cooled config must also be excluded');
+        db.prepare('UPDATE configs SET quota_cooldown_until = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), cfgId);
+        standbyPool.pruneExpiredCooldowns();
+        assert(CandidateRanker.getRankedCandidates('all').map((c) => c.id).includes(cfgId), 'Expired config cooldown must re-appear in CandidateRanker');
+
+        console.log('  ✔ 24h default config cooldown, CandidateRanker exclusion, manual clear, and expiry verified.\n');
+      } finally {
+        standbyPool.clearCooldown('198.51.100.203');
+        db.prepare('DELETE FROM configs WHERE id = ?').run(cfgId);
+      }
     }
 
     console.log('====================================================');

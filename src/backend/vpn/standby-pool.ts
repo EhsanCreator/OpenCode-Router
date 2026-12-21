@@ -116,12 +116,12 @@ export class StandbyPool extends EventEmitter {
     reason?: string
   ): IpCooldownInfo {
     const cleanIp = egressIp.trim();
-    const defaultMinutes = Math.max(1, parseInt(getSetting('default_cooldown_minutes', '120'), 10) || 120);
+    const defaultMinutes = Math.max(1, parseInt(getSetting('default_cooldown_minutes', '1440'), 10) || 1440);
     const hasConfirmedRetry = typeof retryAfterSeconds === 'number' && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0;
     const ttlSeconds = hasConfirmedRetry ? Math.round(retryAfterSeconds!) : defaultMinutes * 60;
     const resetStatus: 'confirmed' | 'estimated' = hasConfirmedRetry ? 'confirmed' : 'estimated';
     const resetAtUtc = new Date(Date.now() + ttlSeconds * 1000).toISOString();
-    const cleanReason = (reason || (hasConfirmedRetry ? 'Quota exhausted (Retry-After)' : 'Quota exhausted (estimated cooldown)')).slice(0, 240);
+    const cleanReason = (reason || (hasConfirmedRetry ? 'Quota exhausted (Retry-After)' : 'Quota exhausted (24h cooldown)')).slice(0, 240);
 
     db.prepare(`
       INSERT INTO ip_cooldowns (egress_ip, config_id, reason, retry_after_seconds, reset_at_utc, reset_status, created_at)
@@ -134,6 +134,14 @@ export class StandbyPool extends EventEmitter {
         reset_status = excluded.reset_status,
         created_at = datetime('now')
     `).run(cleanIp, configId ?? null, cleanReason, hasConfirmedRetry ? ttlSeconds : null, resetAtUtc, resetStatus);
+
+    if (configId !== undefined && configId !== null) {
+      db.prepare(`
+        UPDATE configs
+        SET quota_cooldown_until = ?, last_status = 'rate_limited'
+        WHERE id = ?
+      `).run(resetAtUtc, configId);
+    }
 
     this.emitCooldownsChanged();
 
@@ -149,10 +157,42 @@ export class StandbyPool extends EventEmitter {
     };
   }
 
+  /**
+   * Persist a 24h (or Retry-After) quota cooldown directly on a config row and,
+   * when egressIp is known, also record the corresponding IP cooldown entry.
+   */
+  public recordConfigCooldown(
+    configId: number,
+    egressIp?: string | null,
+    retryAfterSeconds?: number,
+    reason?: string
+  ): { resetAtUtc: string; resetStatus: 'confirmed' | 'estimated'; ttlSeconds: number } {
+    if (egressIp && egressIp.trim().length > 0) {
+      const info = this.recordCooldown(egressIp, configId, retryAfterSeconds, reason);
+      return { resetAtUtc: info.resetAtUtc, resetStatus: info.resetStatus, ttlSeconds: info.remainingSeconds };
+    }
+
+    const defaultMinutes = Math.max(1, parseInt(getSetting('default_cooldown_minutes', '1440'), 10) || 1440);
+    const hasConfirmedRetry = typeof retryAfterSeconds === 'number' && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0;
+    const ttlSeconds = hasConfirmedRetry ? Math.round(retryAfterSeconds!) : defaultMinutes * 60;
+    const resetStatus: 'confirmed' | 'estimated' = hasConfirmedRetry ? 'confirmed' : 'estimated';
+    const resetAtUtc = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+
+    db.prepare(`
+      UPDATE configs
+      SET quota_cooldown_until = ?, last_status = 'rate_limited'
+      WHERE id = ?
+    `).run(resetAtUtc, configId);
+
+    this.emitCooldownsChanged();
+    return { resetAtUtc, resetStatus, ttlSeconds };
+  }
+
   public pruneExpiredCooldowns(): number {
     const nowIso = new Date().toISOString();
-    const info = db.prepare('DELETE FROM ip_cooldowns WHERE reset_at_utc <= ?').run(nowIso);
-    return info.changes;
+    const ipInfo = db.prepare('DELETE FROM ip_cooldowns WHERE reset_at_utc <= ?').run(nowIso);
+    const cfgInfo = db.prepare('UPDATE configs SET quota_cooldown_until = NULL WHERE quota_cooldown_until IS NOT NULL AND quota_cooldown_until <= ?').run(nowIso);
+    return ipInfo.changes + cfgInfo.changes;
   }
 
   public listActiveCooldowns(): IpCooldownInfo[] {
@@ -196,7 +236,12 @@ export class StandbyPool extends EventEmitter {
   }
 
   public clearCooldown(egressIp: string): boolean {
-    const info = db.prepare('DELETE FROM ip_cooldowns WHERE egress_ip = ?').run(egressIp.trim());
+    const cleanIp = egressIp.trim();
+    db.prepare(`
+      UPDATE configs SET quota_cooldown_until = NULL
+      WHERE id IN (SELECT config_id FROM ip_cooldowns WHERE egress_ip = ? AND config_id IS NOT NULL)
+    `).run(cleanIp);
+    const info = db.prepare('DELETE FROM ip_cooldowns WHERE egress_ip = ?').run(cleanIp);
     if (info.changes > 0) {
       this.emitCooldownsChanged();
       return true;
