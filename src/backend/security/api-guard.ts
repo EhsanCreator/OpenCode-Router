@@ -188,7 +188,7 @@ export function createCorsMiddleware(port: number, bindHost: string = DEFAULT_BI
       // Disallow untrusted cross-origin requests
       return callback(null, false);
     },
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
     credentials: false,
     maxAge: 86400

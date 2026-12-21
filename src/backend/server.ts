@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import { db, initDatabase, getSetting, setSetting } from './db/database';
 import { VpnEngine } from './vpn/vpn-engine';
+import { SlotManager } from './vpn/slot-manager';
 import { OpenCodeService, APPROVED_FREE_MODELS } from './opencode/opencode-service';
 import { ConnectionOrchestrator } from './orchestrator/connection-orchestrator';
 import { ConfigFetcher } from './discovery/config-fetcher';
@@ -45,13 +46,14 @@ initDatabase();
 
 const orchestrator = ConnectionOrchestrator.getInstance();
 const vpn = VpnEngine.getInstance();
+const slotManager = SlotManager.getInstance();
 const opencode = OpenCodeService.getInstance();
 
 // Server-Sent Events (SSE) clients
 const sseClients: Set<Response> = new Set();
 
-orchestrator.on('progress', (data) => {
-  const payload = `data: ${JSON.stringify(data)}\n\n`;
+function broadcastSse(payloadObj: Record<string, any>): void {
+  const payload = `data: ${JSON.stringify(payloadObj)}\n\n`;
   for (const client of sseClients) {
     try {
       client.write(payload);
@@ -59,6 +61,18 @@ orchestrator.on('progress', (data) => {
       sseClients.delete(client);
     }
   }
+}
+
+orchestrator.on('progress', (data) => {
+  broadcastSse(data);
+});
+
+slotManager.on('slots_changed', (slots) => {
+  broadcastSse({
+    type: 'slots_changed',
+    slots,
+    activeConnection: vpn.getActiveConfig()
+  });
 });
 
 // SSE endpoint
@@ -75,7 +89,8 @@ app.get('/api/events', (req: Request, res: Response) => {
     phase: orchestrator.getStatus().phase,
     message: orchestrator.getStatus().message,
     stats: orchestrator.getStatus().stats,
-    activeConnection: vpn.getActiveConfig()
+    activeConnection: vpn.getActiveConfig(),
+    slots: slotManager.listSlots()
   })}\n\n`);
 
   req.on('close', () => {
@@ -93,25 +108,191 @@ app.get('/api/status', async (req: Request, res: Response) => {
     socksPort: getSetting('socks_port', '10808'),
     httpPort: getSetting('http_port', '10809'),
     scanCandidateLimit: getSetting('scan_candidate_limit', '100'),
+    slotCount: parseInt(getSetting('slot_count', '3'), 10) || 3,
+    autoFailoverEnabled: getSetting('auto_failover_enabled', 'true') === 'true',
+    healthCheckIntervalSeconds: parseInt(getSetting('health_check_interval_seconds', '60'), 10) || 60,
     verificationModel: opencode.getApprovedVerificationModel(),
     approvedFreeModels: APPROVED_FREE_MODELS
   });
 });
 
-// Trigger "Find Working Connection"
+// Trigger "Find Working Connection" (single or multi-slot)
 app.post('/api/workflow/start', async (req: Request, res: Response) => {
   const forceRefresh = Boolean(req.body.forceRefresh);
   const scanLimit = req.body.scanLimit;
+  const targetCount = req.body.targetCount !== undefined ? parseInt(String(req.body.targetCount), 10) : undefined;
+  const slotIds = Array.isArray(req.body.slotIds) ? req.body.slotIds.map((n: any) => parseInt(String(n), 10)).filter((n: number) => Number.isInteger(n) && n >= 1) : undefined;
+
   if (orchestrator.getStatus().isRunning) {
     return res.status(409).json({ error: 'Testing workflow already running' });
   }
 
   // Run asynchronously so response is returned immediately
-  orchestrator.findWorkingConnection(forceRefresh, scanLimit).catch((err) => {
-    console.error('Workflow error:', err);
-  });
+  if ((targetCount && targetCount > 1) || (slotIds && slotIds.length > 0)) {
+    orchestrator.findWorkingConnectionsForSlots({ targetCount, slotIds, forceRefreshSources: forceRefresh, scanLimit }).catch((err) => {
+      console.error('Multi-slot workflow error:', err);
+    });
+  } else {
+    orchestrator.findWorkingConnection(forceRefresh, scanLimit).catch((err) => {
+      console.error('Workflow error:', err);
+    });
+  }
 
   res.json({ success: true, message: 'Workflow started' });
+});
+
+// =========================================================================
+// Multi-Slot & Session Lease API
+// =========================================================================
+
+app.get('/api/slots', (req: Request, res: Response) => {
+  res.json({ slots: slotManager.listSlots() });
+});
+
+app.post('/api/slots', (req: Request, res: Response) => {
+  try {
+    const { slotId, label, socksPort, httpPort } = req.body || {};
+    const slot = slotManager.createSlot({
+      slotId: slotId !== undefined ? parseInt(String(slotId), 10) : undefined,
+      label: typeof label === 'string' ? label : undefined,
+      socksPort: socksPort !== undefined ? parseInt(String(socksPort), 10) : undefined,
+      httpPort: httpPort !== undefined ? parseInt(String(httpPort), 10) : undefined
+    });
+    res.status(201).json({ success: true, slot, slots: slotManager.listSlots() });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Lease endpoints must be defined before :slotId param routes
+app.post('/api/slots/lease', (req: Request, res: Response) => {
+  try {
+    const { slotId, pid, cwd, label } = req.body || {};
+    const parsedSlotId = slotId !== undefined && slotId !== null && slotId !== '' ? parseInt(String(slotId), 10) : undefined;
+    if (parsedSlotId !== undefined && (!Number.isInteger(parsedSlotId) || parsedSlotId < 1)) {
+      return res.status(400).json({ error: 'Invalid slotId parameter' });
+    }
+    const parsedPid = pid !== undefined && pid !== null ? parseInt(String(pid), 10) : undefined;
+    const lease = slotManager.acquireLease({
+      slotId: parsedSlotId,
+      pid: parsedPid && Number.isInteger(parsedPid) && parsedPid > 0 ? parsedPid : undefined,
+      cwd: typeof cwd === 'string' ? cwd : undefined,
+      label: typeof label === 'string' ? label : undefined
+    });
+    res.json({ success: true, ...lease });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/slots/lease/:leaseId', (req: Request, res: Response) => {
+  const leaseId = String(req.params.leaseId);
+  const released = slotManager.releaseLease(leaseId);
+  res.json({ success: true, released });
+});
+
+app.post('/api/slots/fill', (req: Request, res: Response) => {
+  if (orchestrator.getStatus().isRunning) {
+    return res.status(409).json({ error: 'Testing workflow already running' });
+  }
+  const forceRefresh = Boolean(req.body?.forceRefresh);
+  const scanLimit = req.body?.scanLimit;
+  const targetCount = req.body?.targetCount !== undefined
+    ? parseInt(String(req.body.targetCount), 10)
+    : (parseInt(getSetting('slot_count', '3'), 10) || 3);
+  const slotIds = Array.isArray(req.body?.slotIds)
+    ? req.body.slotIds.map((n: any) => parseInt(String(n), 10)).filter((n: number) => Number.isInteger(n) && n >= 1)
+    : undefined;
+
+  orchestrator.findWorkingConnectionsForSlots({
+    targetCount,
+    slotIds,
+    forceRefreshSources: forceRefresh,
+    scanLimit
+  }).catch((err) => {
+    console.error('Slot fill error:', err);
+  });
+
+  res.json({ success: true, message: 'Multi-slot fill started', targetCount });
+});
+
+app.post('/api/slots/stop-all', async (req: Request, res: Response) => {
+  await slotManager.stopAll();
+  res.json({ success: true, slots: slotManager.listSlots() });
+});
+
+app.patch('/api/slots/:slotId', async (req: Request, res: Response) => {
+  try {
+    const slotId = parseInt(String(req.params.slotId), 10);
+    if (!Number.isInteger(slotId) || slotId < 1) {
+      return res.status(400).json({ error: 'Invalid slotId' });
+    }
+    const { label, socksPort, httpPort } = req.body || {};
+    const slot = await slotManager.updateSlot(slotId, {
+      label: typeof label === 'string' ? label : undefined,
+      socksPort: socksPort !== undefined ? parseInt(String(socksPort), 10) : undefined,
+      httpPort: httpPort !== undefined ? parseInt(String(httpPort), 10) : undefined
+    });
+    res.json({ success: true, slot, slots: slotManager.listSlots() });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/slots/:slotId', async (req: Request, res: Response) => {
+  try {
+    const slotId = parseInt(String(req.params.slotId), 10);
+    if (!Number.isInteger(slotId) || slotId < 1) {
+      return res.status(400).json({ error: 'Invalid slotId' });
+    }
+    await slotManager.deleteSlot(slotId);
+    res.json({ success: true, slots: slotManager.listSlots() });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/slots/:slotId/activate', async (req: Request, res: Response) => {
+  const slotId = parseInt(String(req.params.slotId), 10);
+  const configId = parseInt(String(req.body?.configId), 10);
+  const row = db.prepare('SELECT * FROM configs WHERE id = ?').get(configId) as any;
+  if (!row) {
+    return res.status(404).json({ error: 'Configuration not found' });
+  }
+  const slot = slotManager.getSlot(slotId);
+  if (!slot) {
+    return res.status(404).json({ error: `Slot ${slotId} not found` });
+  }
+  const started = await slotManager.startSlot(slotId, row, false);
+  if (!started) {
+    return res.status(500).json({ error: `Failed to start proxy engine for Slot ${slotId}` });
+  }
+  slotManager.lockSlotConfig(slotId, row, row.last_latency_ms ?? undefined, undefined, `Manually activated on Slot #${slotId}`);
+  db.prepare('UPDATE configs SET is_active = 1 WHERE id = ?').run(configId);
+  res.json({ success: true, slot: slotManager.getSlot(slotId), slots: slotManager.listSlots() });
+});
+
+app.post('/api/slots/:slotId/stop', async (req: Request, res: Response) => {
+  const slotId = parseInt(String(req.params.slotId), 10);
+  await slotManager.stopSlot(slotId);
+  res.json({ success: true, slot: slotManager.getSlot(slotId), slots: slotManager.listSlots() });
+});
+
+app.post('/api/slots/:slotId/test', async (req: Request, res: Response) => {
+  const slotId = parseInt(String(req.params.slotId), 10);
+  const slot = slotManager.getSlot(slotId);
+  if (!slot || !slot.config) {
+    return res.status(400).json({ error: `No active configuration on Slot ${slotId}` });
+  }
+  const proxyTest = await LatencyTester.testProxyHttp(slot.httpPort, 3000);
+  const opencodeTest = await opencode.testOpenCodeConnection(slot.httpPort, slot.socksPort, 15);
+  res.json({ slotId, active: slot.config, proxyTest, opencodeTest });
+});
+
+app.post('/api/slots/:slotId/rotate', async (req: Request, res: Response) => {
+  const slotId = parseInt(String(req.params.slotId), 10);
+  const result = await orchestrator.rotateSlot(slotId);
+  res.status(result.success ? 200 : 500).json({ ...result, slots: slotManager.listSlots() });
 });
 
 // Update Settings
@@ -255,29 +436,33 @@ app.post('/api/configs/test-single', async (req: Request, res: Response) => {
   });
 });
 
-// Manually activate a configuration
+// Manually activate a configuration (supports optional slotId, defaults to 1)
 app.post('/api/configs/:id/activate', async (req: Request, res: Response) => {
   const id = parseInt(String(req.params.id), 10);
+  const slotId = req.body?.slotId !== undefined ? parseInt(String(req.body.slotId), 10) : 1;
   const row = db.prepare('SELECT * FROM configs WHERE id = ?').get(id) as any;
   if (!row) {
     return res.status(404).json({ error: 'Configuration not found' });
   }
+  const slot = slotManager.getSlot(slotId);
+  if (!slot) {
+    return res.status(404).json({ error: `Slot ${slotId} not found` });
+  }
 
-  const httpPort = parseInt(getSetting('http_port', '10809'), 10);
-  const socksPort = parseInt(getSetting('socks_port', '10808'), 10);
-
-  const started = await vpn.start(row, socksPort, httpPort);
+  const started = await slotManager.startSlot(slotId, row, false);
   if (!started) {
     return res.status(500).json({ error: 'Failed to start proxy engine' });
   }
 
-  db.prepare('UPDATE configs SET is_active = 0').run();
+  slotManager.lockSlotConfig(slotId, row, row.last_latency_ms ?? undefined, undefined, `Manually activated on Slot #${slotId}`);
   db.prepare('UPDATE configs SET is_active = 1 WHERE id = ?').run(id);
 
   res.json({
     success: true,
-    message: `Activated ${row.remark || row.address}`,
-    active: vpn.getActiveConfig()
+    message: `Activated ${row.remark || row.address} on Slot #${slotId}`,
+    active: vpn.getActiveConfig(),
+    slot: slotManager.getSlot(slotId),
+    slots: slotManager.listSlots()
   });
 });
 
@@ -404,6 +589,9 @@ export function startServer(port: number = PORT, host?: string) {
   setActiveBindHost(bindHost);
 
   return app.listen(port, bindHost, () => {
+    slotManager.startHealthMonitor(async (slotId) => {
+      await orchestrator.rotateSlot(slotId);
+    });
     console.log(`[OpenCode Router] Backend server running on http://${bindHost}:${port}`);
   });
 }

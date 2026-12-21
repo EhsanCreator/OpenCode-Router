@@ -3,6 +3,7 @@ import { db, getSetting, setSetting } from '../db/database';
 import { ConfigFetcher } from '../discovery/config-fetcher';
 import { CandidateRanker, RankedConfigRow } from '../tester/candidate-ranker';
 import { VpnEngine } from '../vpn/vpn-engine';
+import { SlotManager, SlotInfo } from '../vpn/slot-manager';
 import { EphemeralTunnelProber } from '../vpn/ephemeral-prober';
 import { LatencyTester, TcpTestResult, ProxyTestResult } from '../tester/latency-tester';
 import { OpenCodeService } from '../opencode/opencode-service';
@@ -77,6 +78,7 @@ export interface WorkflowProgressEvent {
   };
   pipelineMetrics?: PipelineMetrics;
   activeConnection?: any;
+  slots?: SlotInfo[];
 }
 
 export class ConnectionOrchestrator extends EventEmitter {
@@ -88,6 +90,7 @@ export class ConnectionOrchestrator extends EventEmitter {
   private currentPipelineMetrics: PipelineMetrics | undefined;
   private cachedCounts: { total: number; working: number; failed: number; untested: number } | null = null;
   private lastCountsCheck: number = 0;
+  private rotatingSlots: Set<number> = new Set();
 
   private constructor() {
     super();
@@ -129,6 +132,7 @@ export class ConnectionOrchestrator extends EventEmitter {
       isRunning: this.isRunning,
       message: this.lastMessage,
       activeConnection: vpn.getActiveConfig(),
+      slots: SlotManager.getInstance().listSlots(),
       opencode: opencode.getInfo(),
       scanCandidateLimit: getSetting('scan_candidate_limit', '100'),
       stats: {
@@ -157,18 +161,52 @@ export class ConnectionOrchestrator extends EventEmitter {
    * Stage 3: Ranked Sequential OpenCode Verification (using explicitly approved free OpenCode model, early exit on #1)
    */
   public async findWorkingConnection(forceRefreshSources: boolean = false, scanLimitParam?: number | 'all'): Promise<boolean> {
+    return this.findWorkingConnectionsForSlots({
+      slotIds: [1],
+      forceRefreshSources,
+      scanLimit: scanLimitParam
+    });
+  }
+
+  /**
+   * Multi-Slot High-Speed 3-Stage Pipeline:
+   * Discovers healthy candidates once via parallel TCP + EphemeralTunnelProber,
+   * enforces distinct egress IPs across all active slots, runs Stage 3 OpenCode
+   * verification per slot (falling back to healthy Stage 2 distinct-IP tunnels
+   * if the free verification model hits quota/auth limits).
+   */
+  public async findWorkingConnectionsForSlots(options?: {
+    targetCount?: number;
+    slotIds?: number[];
+    forceRefreshSources?: boolean;
+    scanLimit?: number | 'all';
+  }): Promise<boolean> {
     if (this.isRunning) {
       return false;
     }
 
     this.isRunning = true;
     this.isCancelled = false;
-    const vpn = VpnEngine.getInstance();
+    const slotManager = SlotManager.getInstance();
     const opencode = OpenCodeService.getInstance();
 
-    const socksPort = parseInt(getSetting('socks_port', '10808'), 10);
-    const httpPort = parseInt(getSetting('http_port', '10809'), 10);
+    const forceRefreshSources = Boolean(options?.forceRefreshSources);
+    const scanLimitParam = options?.scanLimit;
     const opencodeTimeout = parseInt(getSetting('opencode_timeout_seconds', '22'), 10);
+
+    let targetSlotIds: number[] = [];
+    if (options?.slotIds && options.slotIds.length > 0) {
+      targetSlotIds = Array.from(new Set(options.slotIds.map((id) => Math.max(1, Math.floor(id))))).sort((a, b) => a - b);
+      for (const id of targetSlotIds) {
+        if (!slotManager.getSlot(id)) {
+          slotManager.createSlot({ slotId: id });
+        }
+      }
+    } else {
+      const targetCount = Math.max(1, Math.min(20, Math.floor(options?.targetCount || 1)));
+      slotManager.ensureSlots(targetCount);
+      targetSlotIds = Array.from({ length: targetCount }, (_, i) => i + 1);
+    }
 
     // Determine candidate limit
     let scanLimit: number | 'all' = 100;
@@ -195,7 +233,6 @@ export class ConnectionOrchestrator extends EventEmitter {
         return false;
       }
 
-      // Retrieve deduplicated candidate pool
       const candidates = CandidateRanker.getRankedCandidates(scanLimit);
       if (candidates.length === 0) {
         this.emitProgress('exhausted', 'No candidate configurations available. Please refresh or add sources.');
@@ -203,7 +240,6 @@ export class ConnectionOrchestrator extends EventEmitter {
         return false;
       }
 
-      // Initialize pipeline metrics
       this.currentPipelineMetrics = {
         totalSelected: candidates.length,
         scanLimit,
@@ -214,17 +250,15 @@ export class ConnectionOrchestrator extends EventEmitter {
         bestCandidate: undefined
       };
 
-      // =========================================================================
-      // STAGE 1: Parallel Fast TCP Screening (25 concurrency, 1500ms timeout)
-      // =========================================================================
-      this.emitProgress('tcp_screening', `Stage 1/3: Screening ${candidates.length} candidates with parallel TCP handshakes...`);
+      // STAGE 1: Parallel Fast TCP Screening
+      this.emitProgress('tcp_screening', `Stage 1/3: Screening ${candidates.length} candidates for ${targetSlotIds.length} slot(s)...`);
 
       const tcpPassedCandidates: Array<RankedConfigRow & { tcpLatencyMs: number }> = [];
 
       await LatencyTester.testRemoteTcpPool(
         candidates,
-        25, // bounded concurrency
-        1500, // fast timeout
+        25,
+        1500,
         (candidate, tcpResult) => {
           if (!this.currentPipelineMetrics) return;
           this.currentPipelineMetrics.tcp.completed++;
@@ -280,12 +314,9 @@ export class ConnectionOrchestrator extends EventEmitter {
         return false;
       }
 
-      // Sort TCP-passed candidates by TCP latency
       tcpPassedCandidates.sort((a, b) => a.tcpLatencyMs - b.tcpLatencyMs);
 
-      // =========================================================================
-      // STAGE 2: Parallel Proxy Tunnel Verification (5 workers, isolated ports/configs)
-      // =========================================================================
+      // STAGE 2: Parallel Proxy Tunnel Verification
       this.emitProgress(
         'tunnel_verification',
         `Stage 2/3: Verifying HTTP proxy tunnel for ${tcpPassedCandidates.length} TCP-reachable candidates...`
@@ -295,8 +326,8 @@ export class ConnectionOrchestrator extends EventEmitter {
 
       await EphemeralTunnelProber.testTunnelPool(
         tcpPassedCandidates,
-        5, // bounded concurrency
-        3000, // 3000ms canary request timeout
+        5,
+        3000,
         (candidate, proxyResult) => {
           if (!this.currentPipelineMetrics) return;
           this.currentPipelineMetrics.tunnel.completed++;
@@ -313,7 +344,6 @@ export class ConnectionOrchestrator extends EventEmitter {
               proxyResult
             });
 
-            // Update best candidate tracker
             if (
               !this.currentPipelineMetrics.bestCandidate ||
               (proxyResult.latencyMs > 0 && proxyResult.latencyMs < (this.currentPipelineMetrics.bestCandidate.tunnelLatencyMs || 99999))
@@ -377,224 +407,427 @@ export class ConnectionOrchestrator extends EventEmitter {
         return false;
       }
 
-      // Sort healthy candidates by smart score & tunneled latency (best first)
+      // Sort by lowest verified tunnel latency
       tunnelHealthyCandidates.sort((a, b) => {
-        // Prioritize lowest verified tunnel latency
         const latA = a.proxyResult.latencyMs > 0 ? a.proxyResult.latencyMs : 99999;
         const latB = b.proxyResult.latencyMs > 0 ? b.proxyResult.latencyMs : 99999;
         return latA - latB;
       });
 
-      // =========================================================================
-      // STAGE 3: Ranked Sequential OpenCode Verification (Early Exit on First Pass)
-      // =========================================================================
-      this.emitProgress(
-        'opencode_verification',
-        `Stage 3/3: Verifying OpenCode prompt through best candidate: ${tunnelHealthyCandidates[0].remark} (Model: ${freeModel})...`
-      );
-
-      let verifiedActive = false;
-
-      // Test top healthy tunnel candidates sequentially (stops on first success or account-level quota)
-      for (let i = 0; i < Math.min(tunnelHealthyCandidates.length, 15); i++) {
-        if (this.isCancelled) {
-          await vpn.stop();
-          this.cleanupAndFinish('stopped', 'Testing cancelled by user.');
-          return false;
-        }
-
-        const candidate = tunnelHealthyCandidates[i];
-        if (!this.currentPipelineMetrics) break;
-        this.currentPipelineMetrics.opencode.completed++;
-        this.currentPipelineMetrics.currentCandidate = candidate.remark;
-
-        // Start proxy in testing mode on production ports (10808/10809)
-        const started = await vpn.start(candidate, socksPort, httpPort, true);
-        if (!started) continue;
-
-        this.emitProgress(
-          'opencode_verification',
-          `Testing OpenCode model session through ${candidate.remark} (${candidate.proxyResult.latencyMs}ms)...`,
-          {
-            id: candidate.id,
-            protocol: candidate.protocol,
-            address: candidate.address,
-            port: candidate.port,
-            remark: candidate.remark,
-            security: candidate.security,
-            tcpLatencyMs: candidate.tcpLatencyMs,
-            tunnelLatencyMs: candidate.proxyResult.latencyMs,
-            latencyMs: candidate.proxyResult.latencyMs,
-            status: 'opencode_testing'
-          }
-        );
-
-        const opencodeResult: ClassificationResult = await opencode.testOpenCodeConnection(
-          httpPort,
-          socksPort,
-          opencodeTimeout,
-          freeModel
-        );
-
-        if (opencodeResult.category === 'SUCCESS') {
-          // =====================================================================
-          // Outcome A: Genuine OpenCode Success!
-          // =====================================================================
-          this.currentPipelineMetrics.opencode.passed++;
-          this.recordCandidateResult(candidate.id, candidate.proxyResult.latencyMs, 1, 1, 'SUCCESS', 'OpenCode session confirmed');
-
-          db.prepare(`UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?`).run(candidate.id);
-
-          vpn.lockActiveConfig(
-            candidate,
-            candidate.proxyResult.latencyMs,
-            candidate.proxyResult.egressIp,
-            `Verified working with OpenCode (${candidate.proxyResult.latencyMs}ms latency)`
-          );
-
-          this.emitProgress(
-            'success',
-            `Found working connection! OpenCode verified through ${candidate.remark}.`,
-            {
-              id: candidate.id,
-              protocol: candidate.protocol,
-              address: candidate.address,
-              port: candidate.port,
-              remark: candidate.remark,
-              security: candidate.security,
-              tcpLatencyMs: candidate.tcpLatencyMs,
-              tunnelLatencyMs: candidate.proxyResult.latencyMs,
-              latencyMs: candidate.proxyResult.latencyMs,
-              status: 'opencode_verified'
-            }
-          );
-
-          verifiedActive = true;
-          this.cleanupAndFinish('success', `Working connection activated: ${candidate.remark}`);
-          return true; // Early exit!
-        } else if (
-          opencodeResult.category === 'FREE_DAILY_QUOTA_EXHAUSTED' ||
-          opencodeResult.category === 'TEMPORARY_RATE_LIMIT' ||
-          opencodeResult.category === 'AUTH_FAILURE' ||
-          opencodeResult.category === 'RATE_LIMIT' ||
-          opencodeResult.category === 'AUTH_ERROR' ||
-          opencodeResult.detailedState === 'FREE_DAILY_QUOTA_EXHAUSTED' ||
-          opencodeResult.detailedState === 'TEMPORARY_RATE_LIMIT' ||
-          opencodeResult.detailedState === 'AUTH_FAILURE'
-        ) {
-          // =====================================================================
-          // Outcome B: Model Quota / Auth Error (Proxy tunnel is healthy!)
-          // Preserve the verified healthy tunnel and lock it as active.
-          // Never discard a healthy tunnel due to model-level limits.
-          // =====================================================================
-          this.currentPipelineMetrics.opencode.failed++;
-          const isAuth = opencodeResult.category === 'AUTH_FAILURE' || opencodeResult.category === 'AUTH_ERROR' || opencodeResult.detailedState === 'AUTH_FAILURE';
-          const errorCategory = isAuth ? 'AUTH_ERROR' : 'ACCOUNT_QUOTA';
-          this.recordCandidateResult(candidate.id, candidate.proxyResult.latencyMs, 1, 0, errorCategory, opencodeResult.userMessage);
-
-          db.prepare(`UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?`).run(candidate.id);
-
-          const resetNote = opencodeResult.quotaReset?.resetMessage
-            ? ` ${opencodeResult.quotaReset.resetMessage}`
-            : ' Reset time unknown — awaiting server confirmation.';
-
-          const reasonNote = isAuth
-            ? `Proxy tunnel active (${candidate.proxyResult.latencyMs}ms). Note: OpenCode credentials required.`
-            : `Tunnel Healthy / OpenCode Quota Exhausted (${candidate.proxyResult.latencyMs}ms). free quota reached for model ${freeModel}.${resetNote}`;
-
-          vpn.lockActiveConfig(
-            candidate,
-            candidate.proxyResult.latencyMs,
-            candidate.proxyResult.egressIp,
-            reasonNote
-          );
-
-          const statusType: CandidateProgressStatus = isAuth
-            ? 'opencode_auth_error'
-            : 'opencode_quota';
-
-          this.emitProgress(
-            isAuth ? 'auth_error' : 'rate_limited',
-            opencodeResult.userMessage,
-            {
-              id: candidate.id,
-              protocol: candidate.protocol,
-              address: candidate.address,
-              port: candidate.port,
-              remark: candidate.remark,
-              security: candidate.security,
-              tcpLatencyMs: candidate.tcpLatencyMs,
-              tunnelLatencyMs: candidate.proxyResult.latencyMs,
-              latencyMs: candidate.proxyResult.latencyMs,
-              status: statusType,
-              error: opencodeResult.userMessage
-            }
-          );
-
-          verifiedActive = true;
-          this.cleanupAndFinish(
-            isAuth ? 'auth_error' : 'rate_limited',
-            `Proxy tunnel ready (${candidate.remark}, ${candidate.proxyResult.latencyMs}ms). ${reasonNote}`
-          );
-          return false; // Stopped rotation cleanly
-        } else {
-          // Outcome C: Specific proxy network route error to opencode.ai
-          await vpn.stop();
-          this.recordCandidateResult(candidate.id, candidate.proxyResult.latencyMs, 1, 0, 'NETWORK_ERROR', opencodeResult.userMessage);
-          this.emitProgress('testing', `OpenCode network test failed through ${candidate.remark}. Testing next healthy tunnel...`, {
-            id: candidate.id,
-            protocol: candidate.protocol,
-            address: candidate.address,
-            port: candidate.port,
-            remark: candidate.remark,
-            security: candidate.security,
-            tcpLatencyMs: candidate.tcpLatencyMs,
-            tunnelLatencyMs: candidate.proxyResult.latencyMs,
-            latencyMs: candidate.proxyResult.latencyMs,
-            status: 'failed',
-            error: opencodeResult.userMessage
-          });
+      // Build distinct-egress-IP pool excluding IPs/configs held by non-target running slots
+      const targetSlotSet = new Set(targetSlotIds);
+      const claimedEgressIps = new Set<string>();
+      const claimedConfigIds = new Set<number>();
+      for (const s of slotManager.listSlots()) {
+        if (targetSlotSet.has(s.slotId)) continue;
+        if ((s.status === 'running' || s.status === 'degraded')) {
+          if (s.egressIp) claimedEgressIps.add(s.egressIp);
+          if (s.config?.id) claimedConfigIds.add(s.config.id);
         }
       }
 
-      // If OpenCode prompts failed on routes, lock the #1 healthy tunnel as active proxy
-      if (!verifiedActive && tunnelHealthyCandidates.length > 0) {
-        const best = tunnelHealthyCandidates[0];
-        await vpn.start(best, socksPort, httpPort, false);
-        vpn.lockActiveConfig(
-          best,
-          best.proxyResult.latencyMs,
-          best.proxyResult.egressIp,
-          `Proxy tunnel active (${best.proxyResult.latencyMs}ms). Canary verified.`
-        );
-        db.prepare(`UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?`).run(best.id);
+      // Deduplicate healthy candidates by egress IP (keep fastest per unique IP)
+      const uniqueIpHealthy: typeof tunnelHealthyCandidates = [];
+      const seenPoolIps = new Set<string>();
+      for (const cand of tunnelHealthyCandidates) {
+        const ip = cand.proxyResult.egressIp?.trim();
+        if (claimedConfigIds.has(cand.id)) continue;
+        if (ip) {
+          if (claimedEgressIps.has(ip) || seenPoolIps.has(ip)) continue;
+          seenPoolIps.add(ip);
+        }
+        uniqueIpHealthy.push(cand);
+      }
 
-        this.emitProgress('success', `Tunnel verified and locked: ${best.remark} (${best.proxyResult.latencyMs}ms).`, {
-          id: best.id,
-          protocol: best.protocol,
-          address: best.address,
-          port: best.port,
-          remark: best.remark,
-          security: best.security,
-          tcpLatencyMs: best.tcpLatencyMs,
-          tunnelLatencyMs: best.proxyResult.latencyMs,
-          latencyMs: best.proxyResult.latencyMs,
-          status: 'tunnel_healthy'
-        });
-        this.cleanupAndFinish('success', `Proxy tunnel activated: ${best.remark}`);
+      // STAGE 3: Assign distinct-IP verified tunnels to each target slot
+      this.emitProgress(
+        'opencode_verification',
+        `Stage 3/3: Filling ${targetSlotIds.length} slot(s) from ${uniqueIpHealthy.length} distinct-IP healthy tunnel(s) (Model: ${freeModel})...`
+      );
+
+      let quotaExhausted = false;
+      let quotaOrAuthPhase: 'rate_limited' | 'auth_error' | null = null;
+      let quotaOrAuthMessage = '';
+      let filledCount = 0;
+      let poolCursor = 0;
+
+      for (const slotId of targetSlotIds) {
+        if (this.isCancelled) {
+          this.cleanupAndFinish('stopped', 'Testing cancelled by user.');
+          return filledCount > 0;
+        }
+
+        const slot = slotManager.getSlot(slotId);
+        if (!slot) continue;
+
+        let slotLocked = false;
+        let attemptsForSlot = 0;
+        const maxAttemptsPerSlot = 10;
+
+        while (poolCursor < uniqueIpHealthy.length && attemptsForSlot < maxAttemptsPerSlot) {
+          if (this.isCancelled) {
+            await slotManager.stopSlot(slotId);
+            this.cleanupAndFinish('stopped', 'Testing cancelled by user.');
+            return filledCount > 0;
+          }
+
+          const candidate = uniqueIpHealthy[poolCursor++];
+          const ip = candidate.proxyResult.egressIp?.trim();
+          if (claimedConfigIds.has(candidate.id)) continue;
+          if (ip && claimedEgressIps.has(ip)) continue;
+
+          attemptsForSlot++;
+          if (!this.currentPipelineMetrics) break;
+          this.currentPipelineMetrics.currentCandidate = candidate.remark;
+
+          // Quota/auth already hit on a prior slot -> fast-fill remaining slots with Stage 2 healthy distinct-IP tunnels
+          if (quotaExhausted) {
+            const started = await slotManager.startSlot(slotId, candidate, false);
+            if (!started) continue;
+            slotManager.lockSlotConfig(
+              slotId,
+              candidate,
+              candidate.proxyResult.latencyMs,
+              candidate.proxyResult.egressIp,
+              `Tunnel Healthy (${candidate.proxyResult.latencyMs}ms). Stage 3 skipped (verification model quota/auth).`
+            );
+            db.prepare(`UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?`).run(candidate.id);
+            claimedConfigIds.add(candidate.id);
+            if (ip) claimedEgressIps.add(ip);
+            filledCount++;
+            slotLocked = true;
+
+            this.emitProgress(
+              'opencode_verification',
+              `Slot #${slotId} filled with distinct-IP healthy tunnel: ${candidate.remark} (${candidate.proxyResult.egressIp || 'unknown IP'})`,
+              {
+                id: candidate.id,
+                protocol: candidate.protocol,
+                address: candidate.address,
+                port: candidate.port,
+                remark: candidate.remark,
+                security: candidate.security,
+                tcpLatencyMs: candidate.tcpLatencyMs,
+                tunnelLatencyMs: candidate.proxyResult.latencyMs,
+                latencyMs: candidate.proxyResult.latencyMs,
+                status: 'tunnel_healthy'
+              }
+            );
+            break;
+          }
+
+          this.currentPipelineMetrics.opencode.completed++;
+          const started = await slotManager.startSlot(slotId, candidate, true);
+          if (!started) continue;
+
+          this.emitProgress(
+            'opencode_verification',
+            `Slot #${slotId}: Testing OpenCode through ${candidate.remark} (${candidate.proxyResult.latencyMs}ms)...`,
+            {
+              id: candidate.id,
+              protocol: candidate.protocol,
+              address: candidate.address,
+              port: candidate.port,
+              remark: candidate.remark,
+              security: candidate.security,
+              tcpLatencyMs: candidate.tcpLatencyMs,
+              tunnelLatencyMs: candidate.proxyResult.latencyMs,
+              latencyMs: candidate.proxyResult.latencyMs,
+              status: 'opencode_testing'
+            }
+          );
+
+          const opencodeResult: ClassificationResult = await opencode.testOpenCodeConnection(
+            slot.httpPort,
+            slot.socksPort,
+            opencodeTimeout,
+            freeModel
+          );
+
+          if (opencodeResult.category === 'SUCCESS') {
+            this.currentPipelineMetrics.opencode.passed++;
+            this.recordCandidateResult(candidate.id, candidate.proxyResult.latencyMs, 1, 1, 'SUCCESS', `Slot #${slotId} OpenCode session confirmed`);
+            db.prepare(`UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?`).run(candidate.id);
+            slotManager.lockSlotConfig(
+              slotId,
+              candidate,
+              candidate.proxyResult.latencyMs,
+              candidate.proxyResult.egressIp,
+              `Verified working with OpenCode on Slot #${slotId} (${candidate.proxyResult.latencyMs}ms)`
+            );
+            claimedConfigIds.add(candidate.id);
+            if (ip) claimedEgressIps.add(ip);
+            filledCount++;
+            slotLocked = true;
+
+            this.emitProgress(
+              'opencode_verification',
+              `Slot #${slotId} verified! ${candidate.remark} (${candidate.proxyResult.egressIp || 'IP hidden'})`,
+              {
+                id: candidate.id,
+                protocol: candidate.protocol,
+                address: candidate.address,
+                port: candidate.port,
+                remark: candidate.remark,
+                security: candidate.security,
+                tcpLatencyMs: candidate.tcpLatencyMs,
+                tunnelLatencyMs: candidate.proxyResult.latencyMs,
+                latencyMs: candidate.proxyResult.latencyMs,
+                status: 'opencode_verified'
+              }
+            );
+            break;
+          } else if (
+            opencodeResult.category === 'FREE_DAILY_QUOTA_EXHAUSTED' ||
+            opencodeResult.category === 'TEMPORARY_RATE_LIMIT' ||
+            opencodeResult.category === 'AUTH_FAILURE' ||
+            opencodeResult.category === 'RATE_LIMIT' ||
+            opencodeResult.category === 'AUTH_ERROR' ||
+            opencodeResult.detailedState === 'FREE_DAILY_QUOTA_EXHAUSTED' ||
+            opencodeResult.detailedState === 'TEMPORARY_RATE_LIMIT' ||
+            opencodeResult.detailedState === 'AUTH_FAILURE'
+          ) {
+            this.currentPipelineMetrics.opencode.failed++;
+            const isAuth =
+              opencodeResult.category === 'AUTH_FAILURE' ||
+              opencodeResult.category === 'AUTH_ERROR' ||
+              opencodeResult.detailedState === 'AUTH_FAILURE';
+            const errorCategory = isAuth ? 'AUTH_ERROR' : 'ACCOUNT_QUOTA';
+            this.recordCandidateResult(candidate.id, candidate.proxyResult.latencyMs, 1, 0, errorCategory, opencodeResult.userMessage);
+            db.prepare(`UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?`).run(candidate.id);
+
+            const resetNote = opencodeResult.quotaReset?.resetMessage
+              ? ` ${opencodeResult.quotaReset.resetMessage}`
+              : ' Reset time unknown — awaiting server confirmation.';
+            const reasonNote = isAuth
+              ? `Proxy tunnel active (${candidate.proxyResult.latencyMs}ms). Note: OpenCode credentials required.`
+              : `Tunnel Healthy / OpenCode Quota Exhausted (${candidate.proxyResult.latencyMs}ms). free quota reached for model ${freeModel}.${resetNote}`;
+
+            slotManager.lockSlotConfig(
+              slotId,
+              candidate,
+              candidate.proxyResult.latencyMs,
+              candidate.proxyResult.egressIp,
+              reasonNote
+            );
+            claimedConfigIds.add(candidate.id);
+            if (ip) claimedEgressIps.add(ip);
+            filledCount++;
+            slotLocked = true;
+            quotaExhausted = true;
+            quotaOrAuthPhase = isAuth ? 'auth_error' : 'rate_limited';
+            quotaOrAuthMessage = opencodeResult.userMessage;
+
+            this.emitProgress(
+              quotaOrAuthPhase,
+              opencodeResult.userMessage,
+              {
+                id: candidate.id,
+                protocol: candidate.protocol,
+                address: candidate.address,
+                port: candidate.port,
+                remark: candidate.remark,
+                security: candidate.security,
+                tcpLatencyMs: candidate.tcpLatencyMs,
+                tunnelLatencyMs: candidate.proxyResult.latencyMs,
+                latencyMs: candidate.proxyResult.latencyMs,
+                status: isAuth ? 'opencode_auth_error' : 'opencode_quota',
+                error: opencodeResult.userMessage
+              }
+            );
+            break;
+          } else {
+            await slotManager.stopSlot(slotId);
+            this.recordCandidateResult(candidate.id, candidate.proxyResult.latencyMs, 1, 0, 'NETWORK_ERROR', opencodeResult.userMessage);
+            this.emitProgress('testing', `Slot #${slotId}: OpenCode network test failed through ${candidate.remark}. Trying next healthy tunnel...`, {
+              id: candidate.id,
+              protocol: candidate.protocol,
+              address: candidate.address,
+              port: candidate.port,
+              remark: candidate.remark,
+              security: candidate.security,
+              tcpLatencyMs: candidate.tcpLatencyMs,
+              tunnelLatencyMs: candidate.proxyResult.latencyMs,
+              latencyMs: candidate.proxyResult.latencyMs,
+              status: 'failed',
+              error: opencodeResult.userMessage
+            });
+          }
+        }
+
+        // Fallback: if Stage 3 route tests failed for this slot, lock best remaining distinct-IP healthy tunnel
+        if (!slotLocked) {
+          const fallback = uniqueIpHealthy.find(
+            (c) => !claimedConfigIds.has(c.id) && (!c.proxyResult.egressIp || !claimedEgressIps.has(c.proxyResult.egressIp))
+          );
+          if (fallback) {
+            const started = await slotManager.startSlot(slotId, fallback, false);
+            if (started) {
+              slotManager.lockSlotConfig(
+                slotId,
+                fallback,
+                fallback.proxyResult.latencyMs,
+                fallback.proxyResult.egressIp,
+                `Proxy tunnel active (${fallback.proxyResult.latencyMs}ms). Canary verified.`
+              );
+              db.prepare(`UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?`).run(fallback.id);
+              claimedConfigIds.add(fallback.id);
+              if (fallback.proxyResult.egressIp) claimedEgressIps.add(fallback.proxyResult.egressIp);
+              filledCount++;
+            }
+          }
+        }
+      }
+
+      if (filledCount > 0) {
+        if (quotaOrAuthPhase && targetSlotIds.length === 1) {
+          this.cleanupAndFinish(
+            quotaOrAuthPhase,
+            `Proxy tunnel ready (${filledCount}/${targetSlotIds.length} slot filled). ${quotaOrAuthMessage}`
+          );
+          return false;
+        }
+        const summary = quotaOrAuthPhase
+          ? `Filled ${filledCount}/${targetSlotIds.length} distinct-IP slots (Stage 2 fallback used after verification quota/auth limit).`
+          : `Filled ${filledCount}/${targetSlotIds.length} distinct-IP slot(s) successfully!`;
+        this.cleanupAndFinish('success', summary);
         return true;
       }
 
-      await vpn.stop();
       this.emitProgress('exhausted', 'All tested configurations exhausted without a successful connection.');
       this.cleanupAndFinish('exhausted', 'Configurations exhausted.');
       return false;
     } catch (err: any) {
-      await vpn.stop();
       EphemeralTunnelProber.cleanupAll();
       this.emitProgress('failed', `Unexpected error during testing: ${err.message}`);
       this.cleanupAndFinish('failed', err.message);
       return false;
+    }
+  }
+
+  /**
+   * Hot-swap a single slot onto a fresh healthy distinct-IP node on the SAME local port pair.
+   */
+  public async rotateSlot(slotId: number): Promise<{ success: boolean; slot: SlotInfo | null; message: string }> {
+    const slotManager = SlotManager.getInstance();
+    const slot = slotManager.getSlot(slotId);
+    if (!slot) {
+      return { success: false, slot: null, message: `Slot ${slotId} not found.` };
+    }
+    if (this.rotatingSlots.has(slotId)) {
+      return { success: false, slot, message: `Slot ${slotId} is already rotating.` };
+    }
+
+    this.rotatingSlots.add(slotId);
+    slotManager.setSlotStatus(slotId, 'rotating', 'Finding replacement distinct-IP node...');
+
+    try {
+      const excludedConfigIds = slotManager.getActiveConfigIds(slotId);
+      if (slot.config?.id) excludedConfigIds.add(slot.config.id);
+      const excludedIps = slotManager.getActiveEgressIps(slotId);
+      if (slot.egressIp) excludedIps.add(slot.egressIp);
+
+      const candidates = CandidateRanker.getRankedCandidates(80).filter((c) => !excludedConfigIds.has(c.id));
+      if (candidates.length === 0) {
+        slotManager.setSlotStatus(slotId, slotManager.isSlotRunning(slotId) ? 'degraded' : 'idle', 'No alternative candidates available.');
+        return { success: false, slot: slotManager.getSlot(slotId), message: 'No alternative candidates available.' };
+      }
+
+      const tcpPassed: Array<RankedConfigRow & { tcpLatencyMs: number }> = [];
+      await LatencyTester.testRemoteTcpPool(
+        candidates.slice(0, 40),
+        15,
+        1500,
+        (candidate, tcpResult) => {
+          if (tcpResult.reachable) {
+            tcpPassed.push({ ...candidate, tcpLatencyMs: tcpResult.latencyMs });
+          }
+        }
+      );
+
+      tcpPassed.sort((a, b) => a.tcpLatencyMs - b.tcpLatencyMs);
+
+      const healthy: Array<RankedConfigRow & { tcpLatencyMs: number; proxyResult: ProxyTestResult }> = [];
+      await EphemeralTunnelProber.testTunnelPool(
+        tcpPassed.slice(0, 20),
+        5,
+        3000,
+        (candidate, proxyResult) => {
+          if (proxyResult.success) {
+            const ip = proxyResult.egressIp?.trim();
+            if (!ip || !excludedIps.has(ip)) {
+              const tcp = tcpPassed.find((t) => t.id === candidate.id);
+              healthy.push({ ...candidate, tcpLatencyMs: tcp?.tcpLatencyMs || proxyResult.latencyMs, proxyResult });
+            }
+          }
+        }
+      );
+
+      healthy.sort((a, b) => {
+        const la = a.proxyResult.latencyMs > 0 ? a.proxyResult.latencyMs : 99999;
+        const lb = b.proxyResult.latencyMs > 0 ? b.proxyResult.latencyMs : 99999;
+        return la - lb;
+      });
+
+      if (healthy.length === 0) {
+        slotManager.setSlotStatus(slotId, slotManager.isSlotRunning(slotId) ? 'degraded' : 'idle', 'Rotation failed: no healthy replacement found.');
+        return { success: false, slot: slotManager.getSlot(slotId), message: 'No healthy distinct-IP replacement found.' };
+      }
+
+      const opencode = OpenCodeService.getInstance();
+      const freeModel = opencode.getApprovedVerificationModel();
+      const opencodeTimeout = parseInt(getSetting('opencode_timeout_seconds', '22'), 10);
+
+      for (const candidate of healthy.slice(0, 5)) {
+        const started = await slotManager.startSlot(slotId, candidate, true);
+        if (!started) continue;
+
+        const ocResult = await opencode.testOpenCodeConnection(slot.httpPort, slot.socksPort, opencodeTimeout, freeModel);
+        if (
+          ocResult.category === 'SUCCESS' ||
+          ocResult.category === 'FREE_DAILY_QUOTA_EXHAUSTED' ||
+          ocResult.category === 'TEMPORARY_RATE_LIMIT' ||
+          ocResult.category === 'AUTH_FAILURE' ||
+          ocResult.category === 'RATE_LIMIT' ||
+          ocResult.category === 'AUTH_ERROR'
+        ) {
+          const reason =
+            ocResult.category === 'SUCCESS'
+              ? `Rotated & verified with OpenCode (${candidate.proxyResult.latencyMs}ms)`
+              : `Rotated to healthy tunnel (${candidate.proxyResult.latencyMs}ms). Stage 3 note: ${ocResult.category}`;
+          slotManager.lockSlotConfig(slotId, candidate, candidate.proxyResult.latencyMs, candidate.proxyResult.egressIp, reason);
+          db.prepare(`UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?`).run(candidate.id);
+          return {
+            success: true,
+            slot: slotManager.getSlot(slotId),
+            message: `Slot #${slotId} rotated to ${candidate.remark} (${candidate.proxyResult.egressIp || 'unknown IP'}).`
+          };
+        }
+      }
+
+      // Final fallback to fastest healthy Stage 2 distinct-IP tunnel
+      const best = healthy[0];
+      const started = await slotManager.startSlot(slotId, best, false);
+      if (started) {
+        slotManager.lockSlotConfig(
+          slotId,
+          best,
+          best.proxyResult.latencyMs,
+          best.proxyResult.egressIp,
+          `Rotated to healthy canary tunnel (${best.proxyResult.latencyMs}ms)`
+        );
+        db.prepare(`UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?`).run(best.id);
+        return {
+          success: true,
+          slot: slotManager.getSlot(slotId),
+          message: `Slot #${slotId} rotated to ${best.remark}.`
+        };
+      }
+
+      slotManager.setSlotStatus(slotId, 'idle', 'Rotation failed to start proxy engine.');
+      return { success: false, slot: slotManager.getSlot(slotId), message: 'Failed to start replacement proxy engine.' };
+    } finally {
+      this.rotatingSlots.delete(slotId);
     }
   }
 
@@ -650,7 +883,8 @@ export class ConnectionOrchestrator extends EventEmitter {
         workingCount: status.stats.workingCount
       },
       pipelineMetrics: this.currentPipelineMetrics,
-      activeConnection: status.activeConnection
+      activeConnection: status.activeConnection,
+      slots: status.slots
     };
 
     this.emit('progress', eventData);
@@ -673,7 +907,8 @@ export class ConnectionOrchestrator extends EventEmitter {
         workingCount: status.stats.workingCount
       },
       pipelineMetrics: this.currentPipelineMetrics,
-      activeConnection: status.activeConnection
+      activeConnection: status.activeConnection,
+      slots: status.slots
     });
   }
 }
