@@ -123,12 +123,110 @@ export class OpenCodeService {
     // 1. Linux/macOS Bash Launcher
     const bashScriptPath = path.join(binDir, 'opencode-vpn');
     const bashScript = `#!/usr/bin/env bash
-# Dedicated OpenCode VPN Launcher
+# Dedicated OpenCode VPN Launcher (Multi-Slot & Smart Auto-Leasing)
 # Injects the active local proxy specifically for OpenCode without system-wide routing changes.
 # Enforces isolated standalone execution to prevent silently reusing unproxied background services.
 
-HTTP_PORT="\${OPENCODE_HTTP_PROXY_PORT:-10809}"
-SOCKS_PORT="\${OPENCODE_SOCKS_PROXY_PORT:-10808}"
+ROUTER_URL="\${OPENCODE_ROUTER_URL:-http://127.0.0.1:\${PORT:-3000}}"
+EXPLICIT_SLOT="\${OPENCODE_SLOT:-}"
+EXPLICIT_PORT=""
+FORCE_AUTO=false
+PASSTHROUGH_ARGS=()
+
+# Parse OpenCode-Router flags before forwarding remaining args to opencode
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    --slot)
+      EXPLICIT_SLOT="\$2"
+      shift 2
+      ;;
+    --slot=*)
+      EXPLICIT_SLOT="\${1#--slot=}"
+      shift
+      ;;
+    --port)
+      EXPLICIT_PORT="\$2"
+      shift 2
+      ;;
+    --port=*)
+      EXPLICIT_PORT="\${1#--port=}"
+      shift
+      ;;
+    --auto)
+      FORCE_AUTO=true
+      EXPLICIT_SLOT=""
+      shift
+      ;;
+    --)
+      shift
+      PASSTHROUGH_ARGS+=("\$@")
+      break
+      ;;
+    *)
+      PASSTHROUGH_ARGS+=("\$1")
+      shift
+      ;;
+  esac
+done
+
+set -- "\${PASSTHROUGH_ARGS[@]}"
+
+HTTP_PORT="\${OPENCODE_HTTP_PROXY_PORT:-}"
+SOCKS_PORT="\${OPENCODE_SOCKS_PROXY_PORT:-}"
+ASSIGNED_SLOT=""
+LEASE_ID=""
+EGRESS_IP=""
+
+if [ -n "\$EXPLICIT_PORT" ]; then
+  HTTP_PORT="\$EXPLICIT_PORT"
+  SOCKS_PORT="\$((EXPLICIT_PORT - 1))"
+  ASSIGNED_SLOT="custom"
+elif [ -z "\$HTTP_PORT" ]; then
+  # Acquire a slot lease from the OpenCode Router backend (defaults to --auto)
+  if command -v curl >/dev/null 2>&1; then
+    SAFE_CWD="\$(pwd | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g')"
+    if [ "\$FORCE_AUTO" = false ] && [ -n "\$EXPLICIT_SLOT" ]; then
+      LEASE_PAYLOAD="{\\"slotId\\":\${EXPLICIT_SLOT},\\"pid\\":\$\$,\\"cwd\\":\\"\${SAFE_CWD}\\"}"
+    else
+      LEASE_PAYLOAD="{\\"pid\\":\$\$,\\"cwd\\":\\"\${SAFE_CWD}\\"}"
+    fi
+
+    LEASE_RESP="\$(curl -s --max-time 2 -X POST "\${ROUTER_URL}/api/slots/lease" -H "Content-Type: application/json" -d "\${LEASE_PAYLOAD}" 2>/dev/null || true)"
+    if [ -n "\$LEASE_RESP" ]; then
+      if command -v node >/dev/null 2>&1; then
+        PARSED="\$(node -e 'try{const d=JSON.parse(process.argv[1]);if(d&&d.success&&d.httpPort){console.log([d.leaseId||"",d.slotId||"",d.socksPort||"",d.httpPort||"",d.egressIp||""].join("|"));}}catch{}' "\$LEASE_RESP" 2>/dev/null || true)"
+        if [ -n "\$PARSED" ]; then
+          IFS='|' read -r LEASE_ID ASSIGNED_SLOT SOCKS_PORT HTTP_PORT EGRESS_IP <<< "\$PARSED"
+        fi
+      else
+        LEASE_ID="\$(echo "\$LEASE_RESP" | sed -n 's/.*"leaseId"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')"
+        ASSIGNED_SLOT="\$(echo "\$LEASE_RESP" | sed -n 's/.*"slotId"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p')"
+        SOCKS_PORT="\$(echo "\$LEASE_RESP" | sed -n 's/.*"socksPort"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p')"
+        HTTP_PORT="\$(echo "\$LEASE_RESP" | sed -n 's/.*"httpPort"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/\\1/p')"
+        EGRESS_IP="\$(echo "\$LEASE_RESP" | sed -n 's/.*"egressIp"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')"
+      fi
+    fi
+  fi
+
+  # Deterministic fallback when backend API is offline
+  if [ -z "\$HTTP_PORT" ] || [ -z "\$SOCKS_PORT" ]; then
+    FALLBACK_SLOT="\${EXPLICIT_SLOT:-1}"
+    if ! [[ "\$FALLBACK_SLOT" =~ ^[0-9]+$ ]] || [ "\$FALLBACK_SLOT" -lt 1 ]; then
+      FALLBACK_SLOT=1
+    fi
+    SOCKS_PORT="\$((10808 + (FALLBACK_SLOT - 1) * 2))"
+    HTTP_PORT="\$((10809 + (FALLBACK_SLOT - 1) * 2))"
+    ASSIGNED_SLOT="\$FALLBACK_SLOT"
+    LEASE_ID=""
+  fi
+fi
+
+if [ -z "\$SOCKS_PORT" ]; then
+  SOCKS_PORT="\$((HTTP_PORT - 1))"
+fi
+if [ -z "\$ASSIGNED_SLOT" ]; then
+  ASSIGNED_SLOT="env"
+fi
 
 export http_proxy="http://127.0.0.1:\${HTTP_PORT}"
 export https_proxy="http://127.0.0.1:\${HTTP_PORT}"
@@ -138,6 +236,14 @@ export all_proxy="socks5://127.0.0.1:\${SOCKS_PORT}"
 export ALL_PROXY="socks5://127.0.0.1:\${SOCKS_PORT}"
 export no_proxy="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.18.1"
 export NO_PROXY="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.18.1"
+export OPENCODE_ROUTER_SLOT="\${ASSIGNED_SLOT}"
+export OPENCODE_ROUTER_LEASE_ID="\${LEASE_ID}"
+
+if [ -n "\$EGRESS_IP" ]; then
+  echo "[OpenCode Router] Slot #\${ASSIGNED_SLOT} -> HTTP :\${HTTP_PORT} | SOCKS :\${SOCKS_PORT} | Egress: \${EGRESS_IP}" >&2
+else
+  echo "[OpenCode Router] Slot #\${ASSIGNED_SLOT} -> HTTP :\${HTTP_PORT} | SOCKS :\${SOCKS_PORT}" >&2
+fi
 
 OPENCODE_BIN="${this.binaryPath}"
 if [ ! -x "\$OPENCODE_BIN" ]; then
@@ -171,20 +277,26 @@ for arg in "\$@"; do
   fi
 done
 
-if [ "\$INJECT_STANDALONE" = true ]; then
-  # Inject --standalone only if supported by this OpenCode binary (OpenCode v2+)
-  if "\$OPENCODE_BIN" --help 2>&1 | grep -q -- '--standalone'; then
-    if [ "\$FIRST_ARG" = "run" ]; then
-      shift
-      exec "\$OPENCODE_BIN" run --standalone "\$@"
-    else
-      exec "\$OPENCODE_BIN" --standalone "\$@"
-    fi
+FINAL_ARGS=("\$@")
+if [ "\$INJECT_STANDALONE" = true ] && "\$OPENCODE_BIN" --help 2>&1 | grep -q -- '--standalone'; then
+  if [ "\$FIRST_ARG" = "run" ]; then
+    shift
+    FINAL_ARGS=("run" "--standalone" "\$@")
   else
-    exec "\$OPENCODE_BIN" "\$@"
+    FINAL_ARGS=("--standalone" "\$@")
   fi
+fi
+
+if [ -n "\$LEASE_ID" ]; then
+  release_lease() {
+    curl -s --max-time 1 -X DELETE "\${ROUTER_URL}/api/slots/lease/\${LEASE_ID}" >/dev/null 2>&1 || true
+  }
+  trap release_lease EXIT INT TERM
+  "\$OPENCODE_BIN" "\${FINAL_ARGS[@]}"
+  EXIT_CODE=\$?
+  exit \$EXIT_CODE
 else
-  exec "\$OPENCODE_BIN" "\$@"
+  exec "\$OPENCODE_BIN" "\${FINAL_ARGS[@]}"
 fi
 `;
     try {
@@ -317,15 +429,88 @@ endlocal & exit /b %EXIT_CODE%
     const psScriptPath = path.join(binDir, 'opencode-vpn.ps1');
     const psScript = `<#
 .SYNOPSIS
-    Dedicated OpenCode VPN Launcher for PowerShell
+    Dedicated OpenCode VPN Launcher for PowerShell (Multi-Slot & Smart Auto-Leasing)
 .DESCRIPTION
     Injects the active local proxy specifically for OpenCode without system-wide routing changes.
+    Supports --slot N, --port P, and default --auto smart leasing against the local Router API.
     Enforces isolated standalone execution to prevent silently reusing unproxied background services.
     Preserves real interactive console handles (TTY), raw keyboard input, ANSI sequences, and Ctrl+C.
 #>
 
-$httpPort = if ($env:OPENCODE_HTTP_PROXY_PORT) { $env:OPENCODE_HTTP_PROXY_PORT } else { "10809" }
-$socksPort = if ($env:OPENCODE_SOCKS_PROXY_PORT) { $env:OPENCODE_SOCKS_PROXY_PORT } else { "10808" }
+$routerUrl = if ($env:OPENCODE_ROUTER_URL) { $env:OPENCODE_ROUTER_URL } elseif ($env:PORT) { "http://127.0.0.1:$($env:PORT)" } else { "http://127.0.0.1:3000" }
+$explicitSlot = if ($env:OPENCODE_SLOT) { $env:OPENCODE_SLOT } else { $null }
+$explicitPort = $null
+$forceAuto = $false
+$passthroughArgs = @()
+
+for ($i = 0; $i -lt $args.Count; $i++) {
+    $a = [string]$args[$i]
+    if ($a -eq '--slot' -and ($i + 1) -lt $args.Count) {
+        $explicitSlot = [string]$args[$i + 1]
+        $i++
+    } elseif ($a -like '--slot=*') {
+        $explicitSlot = $a.Substring(7)
+    } elseif ($a -eq '--port' -and ($i + 1) -lt $args.Count) {
+        $explicitPort = [string]$args[$i + 1]
+        $i++
+    } elseif ($a -like '--port=*') {
+        $explicitPort = $a.Substring(7)
+    } elseif ($a -eq '--auto') {
+        $forceAuto = $true
+        $explicitSlot = $null
+    } elseif ($a -eq '--') {
+        if (($i + 1) -lt $args.Count) {
+            $passthroughArgs += $args[($i + 1)..($args.Count - 1)]
+        }
+        break
+    } else {
+        $passthroughArgs += $args[$i]
+    }
+}
+
+$httpPort = $env:OPENCODE_HTTP_PROXY_PORT
+$socksPort = $env:OPENCODE_SOCKS_PROXY_PORT
+$assignedSlot = $null
+$leaseId = $null
+$egressIp = $null
+
+if ($explicitPort) {
+    $httpPort = $explicitPort
+    $socksPort = [string]([int]$explicitPort - 1)
+    $assignedSlot = "custom"
+} elseif (-not $httpPort) {
+    try {
+        $bodyObj = @{ pid = $PID; cwd = (Get-Location).Path }
+        if (-not $forceAuto -and $explicitSlot) {
+            $bodyObj.slotId = [int]$explicitSlot
+        }
+        $bodyJson = $bodyObj | ConvertTo-Json -Compress
+        $resp = Invoke-RestMethod -Method Post -Uri "$routerUrl/api/slots/lease" -ContentType "application/json" -Body $bodyJson -TimeoutSec 2 -ErrorAction Stop
+        if ($resp -and $resp.success -and $resp.httpPort) {
+            $leaseId = [string]$resp.leaseId
+            $assignedSlot = [string]$resp.slotId
+            $socksPort = [string]$resp.socksPort
+            $httpPort = [string]$resp.httpPort
+            $egressIp = if ($resp.egressIp) { [string]$resp.egressIp } else { $null }
+        }
+    } catch {
+        # Graceful offline fallback
+    }
+
+    if (-not $httpPort -or -not $socksPort) {
+        $slotNum = 1
+        if ($explicitSlot -and ($explicitSlot -match '^[0-9]+$')) {
+            $slotNum = [Math]::Max(1, [int]$explicitSlot)
+        }
+        $socksPort = [string](10808 + ($slotNum - 1) * 2)
+        $httpPort = [string](10809 + ($slotNum - 1) * 2)
+        $assignedSlot = [string]$slotNum
+        $leaseId = $null
+    }
+}
+
+if (-not $socksPort) { $socksPort = [string]([int]$httpPort - 1) }
+if (-not $assignedSlot) { $assignedSlot = "env" }
 
 # Snapshot original proxy environment variables using canonical case-insensitive keys.
 # On Windows, environment variable names are case-insensitive; duplicate case variants in hashtables cause parser errors.
@@ -350,8 +535,14 @@ $env:https_proxy = $httpProxyUrl
 $env:all_proxy   = $socksProxyUrl
 $env:no_proxy    = $noProxyList
 
+if ($egressIp) {
+    [Console]::Error.WriteLine("[OpenCode Router] Slot #$assignedSlot -> HTTP :$httpPort | SOCKS :$socksPort | Egress: $egressIp")
+} else {
+    [Console]::Error.WriteLine("[OpenCode Router] Slot #$assignedSlot -> HTTP :$httpPort | SOCKS :$socksPort")
+}
+
 # Check for external server targeting
-foreach ($arg in $args) {
+foreach ($arg in $passthroughArgs) {
     if ($arg -match "^(--attach|--server|attach)" -or $arg -eq "attach") {
         Write-Warning "[OpenCode Router] Explicit --attach/--server targets an external OpenCode server. Network routing is determined by that server's process, NOT by this launcher's active proxy!"
         break
@@ -381,7 +572,7 @@ try {
 
     # Standalone injection logic
     $injectStandalone = $false
-    $firstArg = if ($args.Count -gt 0) { $args[0] } else { $null }
+    $firstArg = if ($passthroughArgs.Count -gt 0) { $passthroughArgs[0] } else { $null }
     $excludedSubcommands = @('serve', 'web', 'attach', 'completion', 'models', 'providers', 'auth', 'stats', 'export', 'import', 'github', 'pr', 'session', 'plugin', 'db', 'debug', 'upgrade', 'uninstall', 'acp', 'mcp')
 
     if (-not $firstArg) {
@@ -392,7 +583,7 @@ try {
         $injectStandalone = $true
     }
 
-    if ($args -contains '--standalone') {
+    if ($passthroughArgs -contains '--standalone') {
         $injectStandalone = $false
     }
 
@@ -401,16 +592,16 @@ try {
         $helpText = & "$targetBin" --help 2>&1 | Out-String
         if ($helpText -match "--standalone") {
             if ($firstArg -eq 'run') {
-                $remaining = if ($args.Count -gt 1) { $args[1..($args.Count - 1)] } else { @() }
+                $remaining = if ($passthroughArgs.Count -gt 1) { $passthroughArgs[1..($passthroughArgs.Count - 1)] } else { @() }
                 $finalArgs = @('run', '--standalone') + $remaining
             } else {
-                $finalArgs = @('--standalone') + $args
+                $finalArgs = @('--standalone') + $passthroughArgs
             }
         } else {
-            $finalArgs = $args
+            $finalArgs = $passthroughArgs
         }
     } else {
-        $finalArgs = $args
+        $finalArgs = $passthroughArgs
     }
 
     if ($finalArgs.Count -gt 0) {
@@ -421,6 +612,11 @@ try {
     $global:LASTEXITCODE = $LASTEXITCODE
     exit $LASTEXITCODE
 } finally {
+    if ($leaseId) {
+        try {
+            Invoke-RestMethod -Method Delete -Uri "$routerUrl/api/slots/lease/$leaseId" -TimeoutSec 1 -ErrorAction SilentlyContinue | Out-Null
+        } catch {}
+    }
     foreach ($k in $oldEnv.Keys) {
         $origVal = $oldEnv[$k]
         if ($null -ne $origVal) {
