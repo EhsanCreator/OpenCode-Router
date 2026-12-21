@@ -124,6 +124,16 @@ export function initDatabase() {
     );
 
     CREATE INDEX IF NOT EXISTS idx_session_leases_slot ON session_leases(slot_id);
+
+    CREATE TABLE IF NOT EXISTS ip_cooldowns (
+      egress_ip TEXT PRIMARY KEY,
+      config_id INTEGER REFERENCES configs(id) ON DELETE SET NULL,
+      reason TEXT,
+      retry_after_seconds INTEGER,
+      reset_at_utc TEXT NOT NULL,
+      reset_status TEXT NOT NULL DEFAULT 'estimated',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
   `);
 
   // Seed default settings if missing
@@ -139,7 +149,10 @@ export function initDatabase() {
     opencode_verification_model: 'opencode/deepseek-v4.1-flash-free',
     slot_count: '3',
     auto_failover_enabled: 'true',
-    health_check_interval_seconds: '60'
+    health_check_interval_seconds: '60',
+    standby_pool_size: '2',
+    gateway_max_retries: '3',
+    default_cooldown_minutes: '120'
   };
 
   const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');

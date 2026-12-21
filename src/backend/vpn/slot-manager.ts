@@ -9,6 +9,7 @@ import { XrayConfigBuilder } from './xray-config-builder';
 import { safeWriteSensitiveFile, ensureSecureDirectory } from '../security/file-guard';
 import { Platform, ProcessOwnershipRecord } from '../platform/platform';
 import { LatencyTester } from '../tester/latency-tester';
+import { StandbyPool, STANDBY_PORT_MIN, STANDBY_PORT_MAX } from './standby-pool';
 
 export type SlotStatus = 'idle' | 'starting' | 'running' | 'degraded' | 'rotating';
 
@@ -126,6 +127,11 @@ export class SlotManager extends EventEmitter {
 
     this.ensureSlotRowExists(1);
     this.recoverPreviousProcesses();
+
+    StandbyPool.getInstance().bindSlotInspector(
+      () => this.getActiveEgressIps(),
+      () => this.getActiveConfigIds()
+    );
   }
 
   public static getInstance(): SlotManager {
@@ -178,6 +184,14 @@ export class SlotManager extends EventEmitter {
     }
     if (socksPort === httpPort) {
       throw new Error(`SOCKS port (${socksPort}) and HTTP port (${httpPort}) must be different.`);
+    }
+    if (
+      (socksPort >= STANDBY_PORT_MIN && socksPort <= STANDBY_PORT_MAX) ||
+      (httpPort >= STANDBY_PORT_MIN && httpPort <= STANDBY_PORT_MAX)
+    ) {
+      throw new Error(
+        `Ports ${STANDBY_PORT_MIN}-${STANDBY_PORT_MAX} are reserved for the Hot Standby Pool.`
+      );
     }
     if (
       (socksPort >= EPHEMERAL_PORT_MIN && socksPort <= EPHEMERAL_PORT_MAX) ||
@@ -773,6 +787,72 @@ export class SlotManager extends EventEmitter {
     await Promise.all(slots.map((s) => this.stopSlot(s.slot_id, true)));
     this.saveStateFiles();
     this.emitSlotsChanged();
+  }
+
+  /**
+   * Sub-second hot-swap using a pre-warmed node from StandbyPool.
+   * Records cooldown for the failed egress IP and returns the immediate standby proxy ports
+   * plus a `finalize()` callback that rebinds the slot's persistent ports and retires the temp standby process.
+   */
+  public async hotSwapFromStandby(
+    slotId: number,
+    options?: {
+      failedEgressIp?: string | null;
+      failedConfigId?: number | null;
+      retryAfterSeconds?: number;
+      failureReason?: string;
+    }
+  ): Promise<{
+    swapped: boolean;
+    immediateHttpPort?: number;
+    immediateSocksPort?: number;
+    newEgressIp?: string | null;
+    newConfigId?: number;
+    finalize?: () => Promise<void>;
+  }> {
+    const standbyPool = StandbyPool.getInstance();
+    if (options?.failedEgressIp) {
+      standbyPool.recordCooldown(
+        options.failedEgressIp,
+        options.failedConfigId ?? null,
+        options.retryAfterSeconds,
+        options.failureReason || `Slot #${slotId} quota/failure`
+      );
+    }
+
+    const claimed = standbyPool.claimStandby(this.getActiveEgressIps(slotId));
+    if (!claimed) {
+      return { swapped: false };
+    }
+
+    const finalize = async () => {
+      try {
+        const started = await this.startSlot(slotId, claimed.configRow, false);
+        if (started) {
+          this.lockSlotConfig(
+            slotId,
+            claimed.configRow,
+            claimed.latencyMs ?? undefined,
+            claimed.egressIp ?? undefined,
+            `Hot-swapped from Standby Pool (${claimed.latencyMs ?? '?'}ms)`
+          );
+          try {
+            db.prepare("UPDATE configs SET is_active = 1, success_count = success_count + 1, last_status = 'working', consecutive_failures = 0 WHERE id = ?").run(claimed.configRow.id);
+          } catch {}
+        }
+      } finally {
+        await claimed.terminate().catch(() => {});
+      }
+    };
+
+    return {
+      swapped: true,
+      immediateHttpPort: claimed.httpPort,
+      immediateSocksPort: claimed.socksPort,
+      newEgressIp: claimed.egressIp,
+      newConfigId: claimed.configRow.id,
+      finalize
+    };
   }
 
   /**

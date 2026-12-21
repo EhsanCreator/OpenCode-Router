@@ -4,6 +4,7 @@ import { ConfigFetcher } from '../discovery/config-fetcher';
 import { CandidateRanker, RankedConfigRow } from '../tester/candidate-ranker';
 import { VpnEngine } from '../vpn/vpn-engine';
 import { SlotManager, SlotInfo } from '../vpn/slot-manager';
+import { StandbyPool } from '../vpn/standby-pool';
 import { EphemeralTunnelProber } from '../vpn/ephemeral-prober';
 import { LatencyTester, TcpTestResult, ProxyTestResult } from '../tester/latency-tester';
 import { OpenCodeService } from '../opencode/opencode-service';
@@ -414,9 +415,9 @@ export class ConnectionOrchestrator extends EventEmitter {
         return latA - latB;
       });
 
-      // Build distinct-egress-IP pool excluding IPs/configs held by non-target running slots
+      // Build distinct-egress-IP pool excluding IPs/configs held by non-target running slots or in cooldown
       const targetSlotSet = new Set(targetSlotIds);
-      const claimedEgressIps = new Set<string>();
+      const claimedEgressIps = new Set<string>(StandbyPool.getInstance().getCooledDownIps());
       const claimedConfigIds = new Set<number>();
       for (const s of slotManager.listSlots()) {
         if (targetSlotSet.has(s.slotId)) continue;
@@ -680,6 +681,9 @@ export class ConnectionOrchestrator extends EventEmitter {
       }
 
       if (filledCount > 0) {
+        // Warm up the Hot Standby Pool asynchronously for sub-second failover
+        StandbyPool.getInstance().replenish().catch(() => {});
+
         if (quotaOrAuthPhase && targetSlotIds.length === 1) {
           this.cleanupAndFinish(
             quotaOrAuthPhase,
@@ -724,7 +728,10 @@ export class ConnectionOrchestrator extends EventEmitter {
     try {
       const excludedConfigIds = slotManager.getActiveConfigIds(slotId);
       if (slot.config?.id) excludedConfigIds.add(slot.config.id);
-      const excludedIps = slotManager.getActiveEgressIps(slotId);
+      const excludedIps = new Set<string>([
+        ...slotManager.getActiveEgressIps(slotId),
+        ...StandbyPool.getInstance().getCooledDownIps()
+      ]);
       if (slot.egressIp) excludedIps.add(slot.egressIp);
 
       const candidates = CandidateRanker.getRankedCandidates(80).filter((c) => !excludedConfigIds.has(c.id));
