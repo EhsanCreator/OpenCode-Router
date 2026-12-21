@@ -5,6 +5,8 @@ import os from 'os';
 import { db, initDatabase, getSetting, setSetting } from './db/database';
 import { VpnEngine } from './vpn/vpn-engine';
 import { SlotManager } from './vpn/slot-manager';
+import { StandbyPool } from './vpn/standby-pool';
+import { FailoverGateway, createFailoverGatewayRouter } from './vpn/failover-gateway';
 import { OpenCodeService, APPROVED_FREE_MODELS } from './opencode/opencode-service';
 import { ConnectionOrchestrator } from './orchestrator/connection-orchestrator';
 import { ConfigFetcher } from './discovery/config-fetcher';
@@ -39,6 +41,9 @@ app.use(createSecurityGuardMiddleware(PORT, INITIAL_BIND_HOST));
 // Security Hardening: Mandatory Bearer token authentication for remote access
 app.use(createAuthMiddleware());
 
+// Transparent Local Failover Gateway (mounted before express.json to preserve raw streaming bodies)
+app.use('/gateway', createFailoverGatewayRouter());
+
 app.use(express.json({ limit: '10mb' }));
 
 // Initialize SQLite database
@@ -47,6 +52,8 @@ initDatabase();
 const orchestrator = ConnectionOrchestrator.getInstance();
 const vpn = VpnEngine.getInstance();
 const slotManager = SlotManager.getInstance();
+const standbyPool = StandbyPool.getInstance();
+const failoverGateway = FailoverGateway.getInstance();
 const opencode = OpenCodeService.getInstance();
 
 // Server-Sent Events (SSE) clients
@@ -75,6 +82,30 @@ slotManager.on('slots_changed', (slots) => {
   });
 });
 
+standbyPool.on('standby_changed', (standby) => {
+  broadcastSse({
+    type: 'standby_changed',
+    standbyPool: standby
+  });
+});
+
+standbyPool.on('cooldowns_changed', (cooldowns) => {
+  broadcastSse({
+    type: 'cooldowns_changed',
+    cooldowns
+  });
+});
+
+failoverGateway.on('failover', (evt) => {
+  broadcastSse({
+    type: 'gateway_failover',
+    failover: evt,
+    slots: slotManager.listSlots(),
+    standbyPool: standbyPool.listStandby(),
+    cooldowns: standbyPool.listActiveCooldowns()
+  });
+});
+
 // SSE endpoint
 app.get('/api/events', (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -90,7 +121,9 @@ app.get('/api/events', (req: Request, res: Response) => {
     message: orchestrator.getStatus().message,
     stats: orchestrator.getStatus().stats,
     activeConnection: vpn.getActiveConfig(),
-    slots: slotManager.listSlots()
+    slots: slotManager.listSlots(),
+    standbyPool: standbyPool.listStandby(),
+    cooldowns: standbyPool.listActiveCooldowns()
   })}\n\n`);
 
   req.on('close', () => {
@@ -111,6 +144,10 @@ app.get('/api/status', async (req: Request, res: Response) => {
     slotCount: parseInt(getSetting('slot_count', '3'), 10) || 3,
     autoFailoverEnabled: getSetting('auto_failover_enabled', 'true') === 'true',
     healthCheckIntervalSeconds: parseInt(getSetting('health_check_interval_seconds', '60'), 10) || 60,
+    standbyPoolSize: standbyPool.getTargetPoolSize(),
+    gatewayMaxRetries: failoverGateway.getMaxRetries(),
+    standbyPool: standbyPool.listStandby(),
+    cooldowns: standbyPool.listActiveCooldowns(),
     verificationModel: opencode.getApprovedVerificationModel(),
     approvedFreeModels: APPROVED_FREE_MODELS
   });
@@ -293,6 +330,39 @@ app.post('/api/slots/:slotId/rotate', async (req: Request, res: Response) => {
   const slotId = parseInt(String(req.params.slotId), 10);
   const result = await orchestrator.rotateSlot(slotId);
   res.status(result.success ? 200 : 500).json({ ...result, slots: slotManager.listSlots() });
+});
+
+// =========================================================================
+// Hot Standby Pool & IP Cooldown API
+// =========================================================================
+
+app.get('/api/standby', (req: Request, res: Response) => {
+  res.json({
+    standby: standbyPool.listStandby(),
+    cooldowns: standbyPool.listActiveCooldowns(),
+    standbyPoolSize: standbyPool.getTargetPoolSize(),
+    isReplenishing: standbyPool.isReplenishing()
+  });
+});
+
+app.post('/api/standby/replenish', (req: Request, res: Response) => {
+  if (standbyPool.isReplenishing()) {
+    return res.status(409).json({ error: 'Standby pool replenishment already running' });
+  }
+  standbyPool.replenish().catch((err) => {
+    console.error('[StandbyPool] Replenish error:', err);
+  });
+  res.json({ success: true, message: 'Standby pool replenishment started' });
+});
+
+app.get('/api/cooldowns', (req: Request, res: Response) => {
+  res.json({ cooldowns: standbyPool.listActiveCooldowns() });
+});
+
+app.delete('/api/cooldowns/:ip', (req: Request, res: Response) => {
+  const ip = decodeURIComponent(String(req.params.ip));
+  const cleared = standbyPool.clearCooldown(ip);
+  res.json({ success: true, cleared, cooldowns: standbyPool.listActiveCooldowns() });
 });
 
 // Update Settings
