@@ -45,6 +45,8 @@ interface DashboardProps {
   onStopAllSlots: () => void;
   onTestSlot: (slotId: number) => void;
   onRotateSlot: (slotId: number) => void;
+  onReplenishStandby: () => void;
+  onClearCooldown: (ip: string) => void;
   actionLoading: boolean;
   onSelectTab: (tab: any) => void;
   onUpdateVerificationModel: (model: string) => void;
@@ -63,6 +65,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onStopAllSlots,
   onTestSlot,
   onRotateSlot,
+  onReplenishStandby,
+  onClearCooldown,
   actionLoading,
   onSelectTab,
   onUpdateVerificationModel
@@ -132,6 +136,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const slots = status?.slots || [];
   const runningSlotsCount = slots.filter((s) => s.status === 'running' || s.status === 'degraded').length;
+  const standbyPool = status?.standbyPool || [];
+  const standbyPoolSize = status?.standbyPoolSize ?? 2;
+  const cooldowns = status?.cooldowns || [];
+
+  const formatRemaining = (secs: number): string => {
+    if (secs <= 0) return 'ready';
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m`;
+    return `${secs}s`;
+  };
 
   const handleModelChange = (model: string) => {
     setSelectedModel(model);
@@ -844,6 +860,83 @@ export const Dashboard: React.FC<DashboardProps> = ({
             })}
           </div>
         )}
+
+        {/* Hot Standby Pool & Quarantined IP Cooldown Timers */}
+        <div className="pt-4 border-t border-slate-800/80 grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+          <div className="p-3.5 rounded-xl bg-[#090e1a] border border-slate-800/80 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Zap className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="font-bold text-slate-200 uppercase tracking-wider text-[11px]">
+                  Hot Standby Pool ({standbyPool.length}/{standbyPoolSize} Ready)
+                </span>
+              </div>
+              <button
+                onClick={onReplenishStandby}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 text-[10px] font-semibold transition"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Replenish
+              </button>
+            </div>
+            {standbyPool.length === 0 ? (
+              <p className="text-[11px] text-slate-500">
+                No pre-warmed standby nodes yet. Fill slots or click Replenish for sub-second 429 failover.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {standbyPool.map((node) => (
+                  <span
+                    key={node.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 font-mono text-[10px] text-emerald-300"
+                    title={`${node.remark} (:${node.httpPort})`}
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    <span>{node.egressIp || node.address}</span>
+                    {node.latencyMs ? <span className="text-emerald-500">{node.latencyMs}ms</span> : null}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-[#090e1a] border border-slate-800/80 space-y-2.5">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-3.5 h-3.5 text-amber-400" />
+              <span className="font-bold text-slate-200 uppercase tracking-wider text-[11px]">
+                IP Cooldown / Reset Timers ({cooldowns.length})
+              </span>
+            </div>
+            {cooldowns.length === 0 ? (
+              <p className="text-[11px] text-slate-500">
+                No egress IPs currently in quota cooldown.
+              </p>
+            ) : (
+              <div className="space-y-1.5 max-h-28 overflow-y-auto pr-1">
+                {cooldowns.map((cd) => (
+                  <div
+                    key={cd.egressIp}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/20 font-mono text-[10px]"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-amber-300 font-bold">{cd.egressIp}</span>
+                      <span className="text-slate-400 truncate">
+                        ~{formatRemaining(cd.remainingSeconds)} ({cd.resetStatus})
+                      </span>
+                    </div>
+                    <button
+                      onClick={() => onClearCooldown(cd.egressIp)}
+                      title="Clear cooldown"
+                      className="text-slate-400 hover:text-white px-1.5 py-0.5 rounded bg-slate-800/80"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* =========================================================================

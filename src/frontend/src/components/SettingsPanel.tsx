@@ -46,6 +46,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [slotCount, setSlotCount] = useState<string>(String(status?.slotCount || 3));
   const [autoFailover, setAutoFailover] = useState<boolean>(status?.autoFailoverEnabled !== false);
   const [healthInterval, setHealthInterval] = useState<string>(String(status?.healthCheckIntervalSeconds || 60));
+  const [standbySize, setStandbySize] = useState<string>(String(status?.standbyPoolSize ?? 2));
+  const [gatewayRetries, setGatewayRetries] = useState<string>(String(status?.gatewayMaxRetries ?? 3));
 
   const fetchSources = async () => {
     setSourcesLoading(true);
@@ -250,8 +252,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </p>
 
             {[
-              { cmd: 'opencode-vpn', desc: 'Smart auto-lease (default)' },
+              { cmd: 'opencode-vpn', desc: 'Smart auto-lease + transparent failover gateway' },
               { cmd: 'opencode-vpn --slot 2', desc: 'Pin session to Slot #2' },
+              { cmd: 'opencode-vpn --auto-slot --auto', desc: 'Auto-slot + OpenCode auto-approve' },
               { cmd: 'opencode-vpn --port 10811', desc: 'Direct HTTP port override' }
             ].map((item) => (
               <div key={item.cmd} className="flex items-center justify-between p-2.5 rounded-xl bg-[#070b14] border border-slate-800 font-mono text-xs">
@@ -311,6 +314,34 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     onUpdateSetting('health_check_interval_seconds', e.target.value);
                   }}
                   className="w-full bg-[#070b14] border border-slate-800 rounded-xl px-3 py-2 font-mono text-cyan-300 focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-300 font-semibold">Hot Standby Pool Size</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={5}
+                  value={standbySize}
+                  onChange={(e) => {
+                    setStandbySize(e.target.value);
+                    onUpdateSetting('standby_pool_size', e.target.value);
+                  }}
+                  className="w-full bg-[#070b14] border border-slate-800 rounded-xl px-3 py-2 font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-300 font-semibold">Gateway Max 429 Retries</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={10}
+                  value={gatewayRetries}
+                  onChange={(e) => {
+                    setGatewayRetries(e.target.value);
+                    onUpdateSetting('gateway_max_retries', e.target.value);
+                  }}
+                  className="w-full bg-[#070b14] border border-slate-800 rounded-xl px-3 py-2 font-mono text-emerald-300 focus:outline-none focus:border-emerald-500"
                 />
               </div>
             </div>

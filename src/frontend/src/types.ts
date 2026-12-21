@@ -65,6 +65,32 @@ export interface ProxySlot {
   leases: SessionLease[];
 }
 
+export interface StandbyNode {
+  id: string;
+  configId: number;
+  protocol: string;
+  address: string;
+  port: number;
+  remark: string;
+  socksPort: number;
+  httpPort: number;
+  egressIp: string | null;
+  latencyMs: number | null;
+  pid: number | null;
+  readyAt: string;
+}
+
+export interface IpCooldown {
+  egressIp: string;
+  configId: number | null;
+  reason: string | null;
+  retryAfterSeconds: number | null;
+  resetAtUtc: string;
+  resetStatus: 'confirmed' | 'estimated';
+  remainingSeconds: number;
+  createdAt: string;
+}
+
 export interface SystemStatus {
   phase:
     | 'idle'
@@ -86,6 +112,10 @@ export interface SystemStatus {
   slotCount?: number;
   autoFailoverEnabled?: boolean;
   healthCheckIntervalSeconds?: number;
+  standbyPool?: StandbyNode[];
+  standbyPoolSize?: number;
+  cooldowns?: IpCooldown[];
+  gatewayMaxRetries?: number;
   opencode: OpenCodeInfo;
   normalIp: string;
   socksPort: string;

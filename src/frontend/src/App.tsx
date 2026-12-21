@@ -22,6 +22,10 @@ export const App: React.FC = () => {
     slotCount: 3,
     autoFailoverEnabled: true,
     healthCheckIntervalSeconds: 60,
+    standbyPool: [],
+    standbyPoolSize: 2,
+    cooldowns: [],
+    gatewayMaxRetries: 3,
     opencode: {
       installed: true,
       version: '1.19.5',
@@ -122,10 +126,18 @@ export const App: React.FC = () => {
             message: payload.message || prev.message,
             activeConnection: payload.activeConnection !== undefined ? payload.activeConnection : prev.activeConnection,
             slots: payload.slots !== undefined ? payload.slots : prev.slots,
+            standbyPool: payload.standbyPool !== undefined ? payload.standbyPool : prev.standbyPool,
+            cooldowns: payload.cooldowns !== undefined ? payload.cooldowns : prev.cooldowns,
             stats: payload.stats || prev.stats,
             pipelineMetrics: payload.pipelineMetrics !== undefined ? payload.pipelineMetrics : prev.pipelineMetrics
           };
         });
+
+        // Show toast on transparent gateway failover
+        if (payload.type === 'gateway_failover' && payload.failover) {
+          const f = payload.failover;
+          toast.info(`Slot #${f.slotId} auto-switched IP (${f.oldEgressIp || '?'} → ${f.newEgressIp || '?'}) in ${f.durationMs}ms`);
+        }
 
         // Show toast on completion
         if (payload.phase === 'success') {
@@ -302,6 +314,32 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleReplenishStandby = async () => {
+    try {
+      const res = await fetch('/api/standby/replenish', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        toast.info('Replenishing Hot Standby Pool in background...');
+      } else {
+        toast.warning(data.error || 'Replenish already in progress');
+      }
+    } catch (e: any) {
+      toast.error(`Error replenishing standby pool: ${e.message}`);
+    }
+  };
+
+  const handleClearCooldown = async (ip: string) => {
+    try {
+      const res = await fetch(`/api/cooldowns/${encodeURIComponent(ip)}`, { method: 'DELETE' });
+      if (res.ok) {
+        toast.success(`Cleared cooldown for ${ip}`);
+        fetchStatus();
+      }
+    } catch (e: any) {
+      toast.error(`Error clearing cooldown: ${e.message}`);
+    }
+  };
+
   const handleStopWorkflow = async () => {
     try {
       await fetch('/api/workflow/stop', { method: 'POST' });
@@ -439,6 +477,8 @@ export const App: React.FC = () => {
                 onStopAllSlots={handleStopAllSlots}
                 onTestSlot={handleTestSlot}
                 onRotateSlot={handleRotateSlot}
+                onReplenishStandby={handleReplenishStandby}
+                onClearCooldown={handleClearCooldown}
                 actionLoading={actionLoading}
                 onSelectTab={setActiveTab}
                 onUpdateVerificationModel={(m) => handleUpdateSetting('opencode_verification_model', m)}
