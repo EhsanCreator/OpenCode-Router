@@ -18,6 +18,10 @@ export const App: React.FC = () => {
     isRunning: false,
     message: 'System active. Ready to route OpenCode traffic.',
     activeConnection: null,
+    slots: [],
+    slotCount: 3,
+    autoFailoverEnabled: true,
+    healthCheckIntervalSeconds: 60,
     opencode: {
       installed: true,
       version: '1.19.5',
@@ -117,6 +121,7 @@ export const App: React.FC = () => {
             isRunning: payload.phase ? isRunning : prev.isRunning,
             message: payload.message || prev.message,
             activeConnection: payload.activeConnection !== undefined ? payload.activeConnection : prev.activeConnection,
+            slots: payload.slots !== undefined ? payload.slots : prev.slots,
             stats: payload.stats || prev.stats,
             pipelineMetrics: payload.pipelineMetrics !== undefined ? payload.pipelineMetrics : prev.pipelineMetrics
           };
@@ -184,21 +189,116 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const handleStartWorkflow = async (forceRefresh = false, scanLimit?: number | 'all') => {
+  const handleStartWorkflow = async (forceRefresh = false, scanLimit?: number | 'all', targetCount?: number) => {
     setActionLoading(true);
     setLiveLogs([]); // Clear logs for new session
-    toast.info(`Starting 3-stage screening pipeline (${scanLimit === 'all' ? 'All nodes' : `${scanLimit || 100} nodes`})...`);
+    const effectiveSlots = targetCount && targetCount > 1 ? targetCount : 1;
+    toast.info(
+      effectiveSlots > 1
+        ? `Filling ${effectiveSlots} distinct-IP slots (${scanLimit === 'all' ? 'All nodes' : `${scanLimit || 100} nodes`})...`
+        : `Starting 3-stage screening pipeline (${scanLimit === 'all' ? 'All nodes' : `${scanLimit || 100} nodes`})...`
+    );
     try {
       await fetch('/api/workflow/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ forceRefresh, scanLimit })
+        body: JSON.stringify({ forceRefresh, scanLimit, targetCount: effectiveSlots })
       });
       fetchStatus();
     } catch (e: any) {
       toast.error(`Error starting workflow: ${e.message}`);
     } finally {
       setActionLoading(false);
+    }
+  };
+
+  const handleCreateSlot = async () => {
+    try {
+      const res = await fetch('/api/slots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast.success(`Created ${data.slot?.label || 'new slot'} (HTTP :${data.slot?.httpPort} / SOCKS :${data.slot?.socksPort})`);
+        fetchStatus();
+      } else {
+        toast.error(data.error || 'Failed to create slot');
+      }
+    } catch (e: any) {
+      toast.error(`Error creating slot: ${e.message}`);
+    }
+  };
+
+  const handleDeleteSlot = async (slotId: number) => {
+    try {
+      const res = await fetch(`/api/slots/${slotId}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (res.ok) {
+        toast.success(`Deleted Slot #${slotId}`);
+        fetchStatus();
+      } else {
+        toast.error(data.error || 'Failed to delete slot');
+      }
+    } catch (e: any) {
+      toast.error(`Error deleting slot: ${e.message}`);
+    }
+  };
+
+  const handleStopSlot = async (slotId: number) => {
+    try {
+      await fetch(`/api/slots/${slotId}/stop`, { method: 'POST' });
+      toast.success(`Slot #${slotId} stopped`);
+      fetchStatus();
+    } catch (e: any) {
+      toast.error(`Error stopping Slot #${slotId}: ${e.message}`);
+    }
+  };
+
+  const handleStopAllSlots = async () => {
+    try {
+      await fetch('/api/slots/stop-all', { method: 'POST' });
+      toast.success('All proxy slots stopped');
+      fetchStatus();
+    } catch (e: any) {
+      toast.error(`Error stopping all slots: ${e.message}`);
+    }
+  };
+
+  const handleTestSlot = async (slotId: number) => {
+    const tid = toast.loading(`Testing Slot #${slotId}...`);
+    try {
+      const res = await fetch(`/api/slots/${slotId}/test`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || `Slot #${slotId} test failed`, { id: tid });
+      } else if (data.proxyTest?.success && data.opencodeTest?.category === 'SUCCESS') {
+        toast.success(`Slot #${slotId} verified! Latency: ${data.proxyTest.latencyMs}ms`, { id: tid });
+      } else if (data.proxyTest?.success) {
+        toast.info(`Slot #${slotId} tunnel healthy (${data.proxyTest.latencyMs}ms). Note: ${data.opencodeTest?.userMessage}`, { id: tid });
+      } else {
+        toast.error(`Slot #${slotId} proxy probe failed: ${data.proxyTest?.error || 'Unreachable'}`, { id: tid });
+      }
+      fetchStatus();
+    } catch (e: any) {
+      toast.error(`Error testing Slot #${slotId}: ${e.message}`, { id: tid });
+    }
+  };
+
+  const handleRotateSlot = async (slotId: number) => {
+    const tid = toast.loading(`Rotating Slot #${slotId} to a new distinct-IP node...`);
+    try {
+      const res = await fetch(`/api/slots/${slotId}/rotate`, { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        toast.success(data.message || `Slot #${slotId} rotated!`, { id: tid });
+      } else {
+        toast.error(data.message || data.error || `Failed to rotate Slot #${slotId}`, { id: tid });
+      }
+      fetchStatus();
+    } catch (e: any) {
+      toast.error(`Error rotating Slot #${slotId}: ${e.message}`, { id: tid });
     }
   };
 
@@ -333,6 +433,12 @@ export const App: React.FC = () => {
                 onDisconnectVpn={handleDisconnectVpn}
                 onTestCurrent={handleTestCurrent}
                 onRefreshSources={handleRefreshSources}
+                onCreateSlot={handleCreateSlot}
+                onDeleteSlot={handleDeleteSlot}
+                onStopSlot={handleStopSlot}
+                onStopAllSlots={handleStopAllSlots}
+                onTestSlot={handleTestSlot}
+                onRotateSlot={handleRotateSlot}
                 actionLoading={actionLoading}
                 onSelectTab={setActiveTab}
                 onUpdateVerificationModel={(m) => handleUpdateSetting('opencode_verification_model', m)}
@@ -359,6 +465,7 @@ export const App: React.FC = () => {
 
           {activeTab === 'configs' && (
             <ConfigTable
+              slots={status?.slots || []}
               onRefreshSources={handleRefreshSources}
               onImportConfigs={handleImportConfigs}
               onOpenSources={() => setSourcesOpen(true)}

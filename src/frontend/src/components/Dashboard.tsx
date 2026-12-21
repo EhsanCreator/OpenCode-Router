@@ -19,19 +19,32 @@ import {
   Sparkles,
   ArrowRight,
   ShieldAlert,
-  HelpCircle
+  HelpCircle,
+  Plus,
+  Trash2,
+  Copy,
+  Check,
+  Terminal,
+  RotateCw
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { SystemStatus } from '../types';
 import { NetworkCharts, HistoryItem } from './NetworkCharts';
 import { extractCountry, formatLatency, getProtocolBadge } from '../utils/formatters';
 
 interface DashboardProps {
   status: SystemStatus | null;
-  onStartWorkflow: (forceRefresh?: boolean, scanLimit?: number | 'all') => void;
+  onStartWorkflow: (forceRefresh?: boolean, scanLimit?: number | 'all', targetCount?: number) => void;
   onStopWorkflow: () => void;
   onDisconnectVpn: () => void;
   onTestCurrent: () => void;
   onRefreshSources: () => void;
+  onCreateSlot: () => void;
+  onDeleteSlot: (slotId: number) => void;
+  onStopSlot: (slotId: number) => void;
+  onStopAllSlots: () => void;
+  onTestSlot: (slotId: number) => void;
+  onRotateSlot: (slotId: number) => void;
   actionLoading: boolean;
   onSelectTab: (tab: any) => void;
   onUpdateVerificationModel: (model: string) => void;
@@ -44,6 +57,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onDisconnectVpn,
   onTestCurrent,
   onRefreshSources,
+  onCreateSlot,
+  onDeleteSlot,
+  onStopSlot,
+  onStopAllSlots,
+  onTestSlot,
+  onRotateSlot,
   actionLoading,
   onSelectTab,
   onUpdateVerificationModel
@@ -59,6 +78,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
     String(status?.scanCandidateLimit || '100')
   );
   const [customLimit, setCustomLimit] = useState<number>(100);
+  const [targetSlotsOption, setTargetSlotsOption] = useState<string>(String(status?.slotCount || 1));
+  const [customSlotCount, setCustomSlotCount] = useState<number>(4);
+  const [copiedSlotId, setCopiedSlotId] = useState<number | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>(
     status?.verificationModel || 'opencode/deepseek-v4.1-flash-free'
   );
@@ -89,10 +111,27 @@ export const Dashboard: React.FC<DashboardProps> = ({
     return parseInt(scanOption, 10) || 100;
   };
 
+  const getEffectiveTargetSlots = (): number => {
+    if (targetSlotsOption === 'custom') return Math.max(1, Math.min(20, customSlotCount || 1));
+    return Math.max(1, Math.min(20, parseInt(targetSlotsOption, 10) || 1));
+  };
+
   const handleStart = () => {
     const limit = getEffectiveScanLimit();
-    onStartWorkflow(false, limit);
+    const targetSlots = getEffectiveTargetSlots();
+    onStartWorkflow(false, limit, targetSlots);
   };
+
+  const copySlotCommand = (slotId: number) => {
+    const cmd = `opencode-vpn --slot ${slotId}`;
+    navigator.clipboard.writeText(cmd);
+    setCopiedSlotId(slotId);
+    toast.success(`Copied: ${cmd}`);
+    setTimeout(() => setCopiedSlotId(null), 1800);
+  };
+
+  const slots = status?.slots || [];
+  const runningSlotsCount = slots.filter((s) => s.status === 'running' || s.status === 'degraded').length;
 
   const handleModelChange = (model: string) => {
     setSelectedModel(model);
@@ -189,7 +228,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   className="flex items-center gap-2.5 px-6 py-3 rounded-xl bg-gradient-to-r from-emerald-500 via-teal-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 font-extrabold text-sm shadow-xl shadow-emerald-500/25 transition transform active:scale-95 disabled:opacity-50"
                 >
                   <Zap className="w-5 h-5 fill-current" />
-                  Find Working Connection
+                  {getEffectiveTargetSlots() > 1
+                    ? `Fill ${getEffectiveTargetSlots()} Slots`
+                    : 'Find Working Connection'}
                 </button>
               ) : (
                 <button
@@ -239,6 +280,47 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     value={customLimit}
                     onChange={(e) => setCustomLimit(Math.max(1, parseInt(e.target.value, 10) || 100))}
                     className="w-16 ml-1.5 px-1.5 py-1 bg-slate-900 border border-slate-700 rounded-md text-emerald-300 text-center font-mono focus:outline-none"
+                  />
+                )}
+              </div>
+
+              {/* Target Slots Selector Pills */}
+              <div className="flex items-center bg-[#070b14] border border-slate-800 rounded-xl p-1 text-xs">
+                <span className="px-2 text-slate-400 font-semibold flex items-center gap-1">
+                  <Server className="w-3 h-3 text-emerald-400" />
+                  Slots:
+                </span>
+                {['1', '2', '3', '5'].map((opt) => (
+                  <button
+                    key={opt}
+                    onClick={() => setTargetSlotsOption(opt)}
+                    className={`px-2.5 py-1.5 rounded-lg font-mono font-medium transition ${
+                      targetSlotsOption === opt
+                        ? 'bg-cyan-500/20 text-cyan-300 font-bold border border-cyan-500/30 shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt}
+                  </button>
+                ))}
+                <button
+                  onClick={() => setTargetSlotsOption('custom')}
+                  className={`px-2.5 py-1.5 rounded-lg font-mono transition ${
+                    targetSlotsOption === 'custom'
+                      ? 'bg-cyan-500/20 text-cyan-300 font-bold border border-cyan-500/30'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Custom
+                </button>
+                {targetSlotsOption === 'custom' && (
+                  <input
+                    type="number"
+                    min="1"
+                    max="20"
+                    value={customSlotCount}
+                    onChange={(e) => setCustomSlotCount(Math.max(1, Math.min(20, parseInt(e.target.value, 10) || 1)))}
+                    className="w-12 ml-1.5 px-1.5 py-1 bg-slate-900 border border-slate-700 rounded-md text-cyan-300 text-center font-mono focus:outline-none"
                   />
                 )}
               </div>
@@ -587,6 +669,182 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         </div>
       )}
+
+      {/* =========================================================================
+          ACTIVE PROXY SLOTS (MULTI-PORT / PER-SESSION ROUTING)
+         ========================================================================= */}
+      <div className="rounded-2xl bg-[#0d1422] border border-slate-800/80 p-6 shadow-xl space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+          <div className="flex items-center gap-2.5">
+            <Server className="w-5 h-5 text-cyan-400" />
+            <div>
+              <h2 className="text-sm font-bold text-white uppercase tracking-wider">
+                Proxy Slots ({runningSlotsCount}/{slots.length || 1} Active)
+              </h2>
+              <p className="text-[11px] text-slate-400">
+                Each slot runs an isolated Xray process with a unique local port pair and distinct egress IP for parallel OpenCode sessions.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {runningSlotsCount > 0 && (
+              <button
+                onClick={onStopAllSlots}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-xs font-semibold transition"
+              >
+                <PowerOff className="w-3.5 h-3.5" />
+                Stop All
+              </button>
+            )}
+            <button
+              onClick={onCreateSlot}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-xs font-semibold transition"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Slot
+            </button>
+          </div>
+        </div>
+
+        {slots.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-400 rounded-xl bg-[#090e1a] border border-slate-800/80">
+            No proxy slots loaded yet. Click <strong>Add Slot</strong> or <strong>Fill Slots</strong> to initialize tunnels.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {slots.map((slot) => {
+              const slotCountry = extractCountry(slot.config?.remark);
+              const slotProto = getProtocolBadge(slot.config?.protocol || '');
+              const isRunning = slot.status === 'running';
+              const isDegraded = slot.status === 'degraded';
+              const isRotating = slot.status === 'rotating';
+              const statusClass = isRunning
+                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                : isDegraded
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                : isRotating
+                ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                : 'bg-slate-800 text-slate-400 border-slate-700';
+
+              return (
+                <div
+                  key={slot.slotId}
+                  className={`rounded-xl p-4 bg-[#090e1a] border transition space-y-3 ${
+                    isRunning
+                      ? 'border-emerald-500/40'
+                      : isDegraded
+                      ? 'border-amber-500/40'
+                      : 'border-slate-800/80'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-bold text-sm text-white truncate">
+                        {slot.label || `Slot ${slot.slotId}`}
+                      </span>
+                      <span className={`text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded border ${statusClass}`}>
+                        {slot.status}
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-mono text-cyan-300 shrink-0">
+                      :{slot.httpPort} / :{slot.socksPort}
+                    </span>
+                  </div>
+
+                  {slot.config ? (
+                    <div className="space-y-1.5 text-xs">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span>{slotCountry.flag}</span>
+                        <span className="font-semibold text-slate-100 truncate" title={slot.config.remark}>
+                          {slot.config.remark || slot.config.address}
+                        </span>
+                        <span className={`text-[9px] px-1.5 py-0.5 rounded border uppercase font-bold shrink-0 ${slotProto.badgeClass}`}>
+                          {slotProto.label}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between font-mono text-[11px] text-slate-400">
+                        <span>Egress: <span className="text-emerald-300">{slot.egressIp || '—'}</span></span>
+                        <span>{slot.latencyMs ? `${slot.latencyMs} ms` : '—'}</span>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-500 italic py-1">
+                      Idle — assign a node from Configs or click Rotate / Fill Slots.
+                    </p>
+                  )}
+
+                  {/* Active Session Leases */}
+                  <div className="pt-2 border-t border-slate-800/70 flex items-center justify-between text-[11px]">
+                    <span className="text-slate-400 flex items-center gap-1.5">
+                      <Terminal className="w-3.5 h-3.5 text-sky-400" />
+                      <span>{slot.leases.length} active session{slot.leases.length === 1 ? '' : 's'}</span>
+                    </span>
+                    {slot.leases.length > 0 && (
+                      <span
+                        className="text-[10px] font-mono text-slate-500 truncate max-w-[140px]"
+                        title={slot.leases.map((l) => `PID ${l.pid || '?'} ${l.cwd || ''}`).join('\n')}
+                      >
+                        PIDs: {slot.leases.map((l) => l.pid || '?').join(', ')}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Per-slot actions */}
+                  <div className="flex items-center justify-between gap-1.5 pt-1">
+                    <button
+                      onClick={() => copySlotCommand(slot.slotId)}
+                      title={`Copy: opencode-vpn --slot ${slot.slotId}`}
+                      className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[10px] font-mono transition"
+                    >
+                      {copiedSlotId === slot.slotId ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      <span>--slot {slot.slotId}</span>
+                    </button>
+
+                    <div className="flex items-center gap-1">
+                      {slot.config && (
+                        <button
+                          onClick={() => onTestSlot(slot.slotId)}
+                          title="Test slot"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-400 transition"
+                        >
+                          <Activity className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        onClick={() => onRotateSlot(slot.slotId)}
+                        disabled={isRotating}
+                        title="Rotate node on same port"
+                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 transition disabled:opacity-50"
+                      >
+                        <RotateCw className={`w-3.5 h-3.5 ${isRotating ? 'animate-spin' : ''}`} />
+                      </button>
+                      {slot.config && (
+                        <button
+                          onClick={() => onStopSlot(slot.slotId)}
+                          title="Stop slot"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-rose-400 transition"
+                        >
+                          <PowerOff className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {slot.slotId > 1 && (
+                        <button
+                          onClick={() => onDeleteSlot(slot.slotId)}
+                          title="Delete slot"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       {/* =========================================================================
           NETWORK PERFORMANCE CHARTS (ONLY REAL DATA)
